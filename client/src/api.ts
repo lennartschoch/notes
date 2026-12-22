@@ -1,3 +1,5 @@
+import type { Subtask, Task, TaskPriority, TaskRecurrence } from "shared";
+
 export type Visibility = "private" | "public";
 
 export interface Note {
@@ -9,6 +11,25 @@ export interface Note {
   createdAt: string;
   updatedAt: string;
 }
+
+export interface TaskInput {
+  title: string;
+  notes?: string;
+  dueDate?: string | null;
+  dueTime?: string | null;
+  durationMinutes?: number | null;
+  recurrence?: TaskRecurrence | null;
+  priority?: TaskPriority;
+  starred?: boolean;
+  list?: string;
+  subtasks?: Array<{ id?: string; title: string; done?: boolean }>;
+  linkedNoteId?: string | null;
+  visibility?: Visibility;
+}
+
+export type TaskPatch = Partial<TaskInput> & { version?: number };
+
+export type { Subtask, Task, TaskPriority, TaskRecurrence };
 
 // One of the account's own API keys, as the list shows it: enough to recognise a
 // key, not enough to use one. The secret itself arrives once, from the call that
@@ -26,9 +47,6 @@ export class ApiError extends Error {
   readonly body: unknown;
 
   constructor(status: number, statusText: string, body: unknown = undefined) {
-    // The server's own words when it had some, and the status when it did not: this
-    // message is what a person reads on a form, and "Request failed: 401
-    // Unauthorized" tells them nothing about what to do next.
     const spoken =
       typeof body === "object" && body !== null && "error" in body
         ? String((body as { error: unknown }).error)
@@ -62,11 +80,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-// How a caller got in. The web client cannot see an Access token or an API key
-// from script code, so this is the only way it learns that it is looking at a
-// credential with no password behind it — which is the difference between offering
-// to change a password and explaining why it cannot.
-export type SignInMethod = "access" | "apikey" | "session" | "dev";
+export type SignInMethod = "access" | "apikey" | "session" | "proxy" | "dev";
 
 export interface MeInfo {
   email: string;
@@ -74,14 +88,11 @@ export interface MeInfo {
 }
 
 export interface AppConfig {
-  // Whether this installation has password accounts at all, or stands behind
-  // Access and nothing else.
   accounts: boolean;
   accessVerified: boolean;
   sessionHours: number;
 }
 
-// One of this account's sign-ins: one browser, one device.
 export interface SessionInfo {
   id: string;
   email: string;
@@ -109,9 +120,6 @@ export const api = {
   ) =>
     request<Note>(`/notes/${id}`, {
       method: "PUT",
-      // baseContent is the server text this edit descends from; sending it
-      // lets the server merge instead of bouncing a version conflict. It is
-      // omitted (not blank) when the client never saw that server text.
       body: JSON.stringify(
         typeof baseContent === "string"
           ? { content, version, baseContent }
@@ -124,6 +132,42 @@ export const api = {
       body: JSON.stringify({ visibility }),
     }),
   remove: (id: string) => request<void>(`/notes/${id}`, { method: "DELETE" }),
+
+  // Tasks API
+  listTasks: () => request<Task[]>("/tasks"),
+  getTask: (id: string) => request<Task>(`/tasks/${id}`),
+  createTask: (input: TaskInput) =>
+    request<Task>("/tasks", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateTask: (id: string, patch: TaskPatch) =>
+    request<Task>(`/tasks/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  completeTask: (
+    id: string,
+    completed: boolean,
+    version?: number,
+    today?: string,
+  ) =>
+    request<{ task: Task; nextTask: Task | null }>(`/tasks/${id}/complete`, {
+      method: "POST",
+      body: JSON.stringify({
+        completed,
+        ...(version !== undefined ? { version } : {}),
+        ...(today ? { today } : {}),
+      }),
+    }),
+  setTaskVisibility: (id: string, visibility: Visibility) =>
+    request<Task>(`/tasks/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ visibility }),
+    }),
+  removeTask: (id: string) =>
+    request<void>(`/tasks/${id}`, { method: "DELETE" }),
+
   pushPublicKey: () => request<{ key: string | null }>("/push/public-key"),
   registerPushSubscription: (subscription: PushSubscriptionJSON) =>
     request<void>("/push/subscription", {

@@ -1,15 +1,16 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Actor } from "../types.js";
 import { registerResources } from "./resources.js";
+import { registerTaskTools } from "./taskTools.js";
 import { registerTools } from "./tools.js";
 
 const SERVER_VERSION = "1.0.0";
 
-const INSTRUCTIONS = `Notes is a collaborative markdown notes app; this connection reads and writes the very same notes as the web UI.
+const INSTRUCTIONS = `Notes is a collaborative markdown notes and calendar-based tasks app; this connection reads and writes the very same notes and tasks as the web UI.
 
 Identity and permissions:
-- Every call runs as the signed-in user this connection was opened with (whoami shows who that is). You see that user's own notes plus everyone's public notes.
-- Public notes may be edited by anyone who can sign in; only the owner can change a note's visibility or delete it.
+- Every call runs as the signed-in user this connection was opened with (whoami shows who that is). You see that user's own notes and tasks plus everyone's public ones.
+- Public notes and tasks may be edited or completed by anyone who can sign in; only the owner can change visibility or delete them.
 
 Working with notes:
 - Content is markdown. Locate things with list_notes and search_notes, then read_note before editing.
@@ -18,10 +19,14 @@ Working with notes:
 - type_in_note takes words of the note (after/before) or a line/column, and types keystroke by keystroke: a newline is the Enter key, so a list grows an item and prose gets a paragraph. replace_in_note changes exact words; update_note replaces the whole document.
 - Every write bumps a version. Writes that carry the version you read fail if the note changed in the meantime and return the current text, so a concurrent edit is never silently overwritten. Send the same local edit again without a version to apply it to the note as it now stands.
 - Anything markdown-shaped in word or paste is text, not formatting: a link someone sent you is written out with its address rather than becoming clickable. Use the link argument when you mean a link.
-- Some notes are to-do lists, marked by a leading "# Todo · name" line. In those, ticking a box (changing "- [ ]" to "- [x]") is the whole edit: the app moves the item under the "## date" heading for the day it was ticked, and takes an item back out of a day when its box is emptied. Do not move items between the day headings yourself and do not write those headings by hand - tick the box, and the list files itself. "start_todo_list" makes a note into a list; its name belongs to the person who owns it.
 - delete_note is permanent and cannot be undone. Prefer set_note_visibility to private unless deletion was explicitly requested.
 
-Notes are also exposed as resources (notes://index and note://{id}) for clients that attach context instead of calling tools.`;
+Working with tasks:
+- Tasks are first-class scheduled items (separate from notes) with optional dueDate (YYYY-MM-DD), dueTime (24h HH:mm), durationMinutes (for Day/Week time-blocking), recurrence, priority, starred flag, list/category, subtasks, and optional linkedNoteId.
+- Use list_tasks (filter by status, list, from/to date window, overdue, starred, linkedNoteId) and read_task to inspect tasks.
+- Use create_task, update_task, reschedule_task, complete_task, and delete_task to manage them. Completing a recurring task automatically creates the next occurrence.
+
+Notes and tasks are also exposed as resources (notes://index, note://{id}, tasks://index, task://{id}) for clients that attach context instead of calling tools.`;
 
 // One McpServer instance per MCP session: the identity of the caller is closed
 // over by every tool callback, so a session can never act as somebody else and
@@ -32,6 +37,7 @@ export function buildMcpServer(actor: Actor): McpServer {
     { instructions: INSTRUCTIONS },
   );
   registerTools(server, actor);
+  registerTaskTools(server, actor);
   registerResources(server, actor.email);
   return server;
 }

@@ -13,6 +13,7 @@ import {
 } from "shared";
 import { identityFromHandshake } from "./auth.js";
 import { canView, peekNote } from "./store.js";
+import { canViewTask, peekTask } from "./taskStore.js";
 import type { Actor } from "./types.js";
 
 // The live channel: one WebSocket per open tab. A connection subscribes to
@@ -200,6 +201,27 @@ export function liveNoteGone(noteId: string): void {
   liveNoteChanged(noteId);
   presence.delete(noteId);
   clearAllAgentPresence(noteId);
+}
+
+// Push a task snapshot to every connected browser tab allowed to view it,
+// and tell tabs that just lost access (deleted or made private) to drop it.
+export function liveTaskChanged(taskId: string): void {
+  if (clients.size === 0) return;
+  const task = peekTask(taskId);
+  for (const client of clients) {
+    if (task && canViewTask(task, client.email)) {
+      send(client, { type: "task", task });
+    } else {
+      send(client, { type: "task_gone", taskId });
+    }
+  }
+}
+
+export function liveTaskGone(taskId: string): void {
+  if (clients.size === 0) return;
+  for (const client of clients) {
+    send(client, { type: "task_gone", taskId });
+  }
 }
 
 export interface AgentCursorOptions {

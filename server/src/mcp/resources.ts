@@ -4,14 +4,16 @@ import {
 } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { getNote, listNotes } from "../store.js";
+import { getTask, listTasks } from "../taskStore.js";
 import { noteTitle } from "shared";
 import { fullNote, listLines } from "./format.js";
+import { fullTask, taskListLines } from "./taskFormat.js";
 
-// Notes are also exposed as resources, so a client can attach a note (or the
-// whole index) to a prompt as context instead of going through a tool call.
-// Reading is enough to get an id and version; edits still go through the tools.
+// Notes and tasks are also exposed as resources, so a client can attach them
+// to a prompt as context instead of going through a tool call.
 
 export const NOTES_INDEX_URI = "notes://index";
+export const TASKS_INDEX_URI = "tasks://index";
 
 export function registerResources(server: McpServer, email: string): void {
   server.registerResource(
@@ -70,6 +72,67 @@ export function registerResources(server: McpServer, email: string): void {
             uri: uri.href,
             mimeType: "text/markdown",
             text: fullNote(note),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerResource(
+    "tasks-index",
+    TASKS_INDEX_URI,
+    {
+      title: "Tasks index",
+      description:
+        "Every open task visible to you, sorted by due date/time and priority.",
+      mimeType: "text/plain",
+    },
+    async () => {
+      const open = listTasks(email).filter((task) => task.status === "open");
+      const text =
+        open.length === 0
+          ? `No open tasks are visible to ${email}.`
+          : `${open.length} open task(s) visible to ${email}:\n\n${taskListLines(open)}`;
+      return {
+        contents: [{ uri: TASKS_INDEX_URI, mimeType: "text/plain", text }],
+      };
+    },
+  );
+
+  server.registerResource(
+    "task",
+    new ResourceTemplate("task://{id}", {
+      list: async () => ({
+        resources: listTasks(email).map((task) => ({
+          uri: `task://${task.id}`,
+          name: task.id,
+          title: task.title,
+          mimeType: "text/plain",
+        })),
+      }),
+    }),
+    {
+      title: "Task",
+      description: "One task with schedule, recurrence, subtasks, and version.",
+      mimeType: "text/plain",
+    },
+    async (uri, variables) => {
+      const id = String(
+        Array.isArray(variables.id) ? variables.id[0] : (variables.id ?? ""),
+      );
+      const task = getTask(id, email);
+      if (!task) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `No task with id "${id}" is visible to ${email}.`,
+        );
+      }
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "text/plain",
+            text: fullTask(task, email),
           },
         ],
       };

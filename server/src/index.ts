@@ -8,6 +8,7 @@ import express, {
   type Response,
 } from "express";
 import { z } from "zod";
+import { isClockTime, isIsoDate } from "shared";
 import { accessSettings, requireUser } from "./auth.js";
 import { parseBody } from "./body.js";
 import {
@@ -31,6 +32,13 @@ import {
   setNoteVisibility,
   updateNote,
 } from "./changes.js";
+import {
+  completeTask,
+  createTask,
+  deleteTask,
+  setTaskVisibility,
+  updateTask,
+} from "./taskChanges.js";
 import { initNotifier } from "./notifier.js";
 import { initLive } from "./ws.js";
 import { closeKeySessions } from "./mcp/hub.js";
@@ -52,6 +60,7 @@ import {
   touchKey,
 } from "./keys.js";
 import { getNote, init, listNotes } from "./store.js";
+import { getTask, initTasks, listTasks } from "./taskStore.js";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 4000);
@@ -78,6 +87,42 @@ const pushRemovalBody = z.object({ endpoint: z.string().min(1) });
 // given a plain default rather than rejected: the thing being created is the
 // credential, not the label.
 const createKeyBody = z.object({ name: z.string().catch("") });
+
+const isoDateField = z.string().refine(isIsoDate, "Invalid YYYY-MM-DD date");
+const clockTimeField = z.string().refine(isClockTime, "Invalid HH:mm time");
+const recurrenceBody = z.object({
+  freq: z.enum(["daily", "weekly", "monthly", "yearly"]),
+  interval: z.number().int().min(1).max(365).default(1),
+  byWeekday: z.array(z.number().int().min(0).max(6)).optional(),
+  until: isoDateField.nullable().optional(),
+});
+const subtaskBody = z.object({
+  id: z.string().optional(),
+  title: z.string().min(1),
+  done: z.boolean().optional(),
+});
+const createTaskBody = z.object({
+  title: z.string().min(1),
+  notes: z.string().optional(),
+  dueDate: isoDateField.nullable().optional(),
+  dueTime: clockTimeField.nullable().optional(),
+  durationMinutes: z.number().int().min(5).max(1440).nullable().optional(),
+  recurrence: recurrenceBody.nullable().optional(),
+  priority: z.enum(["none", "low", "medium", "high"]).optional(),
+  starred: z.boolean().optional(),
+  list: z.string().optional(),
+  subtasks: z.array(subtaskBody).optional(),
+  linkedNoteId: z.string().nullable().optional(),
+  visibility: z.enum(["private", "public"]).optional(),
+});
+const updateTaskBody = createTaskBody.partial().extend({
+  version: z.number().int().min(0).optional(),
+});
+const completeTaskBody = z.object({
+  completed: z.boolean(),
+  version: z.number().int().min(0).optional(),
+  today: isoDateField.optional(),
+});
 
 const app = express();
 // How many hops of X-Forwarded-* to believe, and which browsers may call this
@@ -176,6 +221,97 @@ app.delete("/api/notes/:id", requireUser, async (req, res) => {
   const removed = await deleteNote(String(req.params.id), req.user!);
   if (!removed) {
     res.status(404).json({ error: "Note not found" });
+    return;
+  }
+  res.status(204).end();
+});
+
+// Calendar-based tasks: same identity, visibility, and live sync rules as notes.
+app.get("/api/tasks", requireUser, (req, res) => {
+  res.json(listTasks(req.user!.email));
+});
+
+app.get("/api/tasks/:id", requireUser, (req, res) => {
+  const task = getTask(String(req.params.id), req.user!.email);
+  if (!task) {
+    res.status(404).json({ error: "Task not found" });
+    return;
+  }
+  res.json(task);
+});
+
+app.post("/api/tasks", requireUser, async (req, res) => {
+  const body = parseBody(createTaskBody, req, res);
+  if (!body) return;
+  const task = await createTask(body, req.user!);
+  res.status(201).json(task);
+});
+
+app.put("/api/tasks/:id", requireUser, async (req, res) => {
+  const body = parseBody(updateTaskBody, req, res);
+  if (!body) return;
+  const { version, ...patch } = body;
+  const result = await updateTask(
+    String(req.params.id),
+    patch,
+    version,
+    req.user!,
+  );
+  if (result.status === "not_found") {
+    res.status(404).json({ error: "Task not found" });
+    return;
+  }
+  if (result.status === "forbidden") {
+    res.status(403).json({ error: "Only the owner can change visibility" });
+    return;
+  }
+  if (result.status === "conflict") {
+    res.status(409).json(result.task);
+    return;
+  }
+  res.json(result.task);
+});
+
+app.post("/api/tasks/:id/complete", requireUser, async (req, res) => {
+  const body = parseBody(completeTaskBody, req, res);
+  if (!body) return;
+  const result = await completeTask(
+    String(req.params.id),
+    body.completed,
+    body.version,
+    req.user!,
+    body.today,
+  );
+  if (result.status === "not_found") {
+    res.status(404).json({ error: "Task not found" });
+    return;
+  }
+  if (result.status === "conflict") {
+    res.status(409).json(result.task);
+    return;
+  }
+  res.json({ task: result.task, nextTask: result.nextTask ?? null });
+});
+
+app.patch("/api/tasks/:id", requireUser, async (req, res) => {
+  const body = parseBody(visibilityBody, req, res);
+  if (!body) return;
+  const task = await setTaskVisibility(
+    String(req.params.id),
+    body.visibility,
+    req.user!,
+  );
+  if (!task) {
+    res.status(404).json({ error: "Task not found" });
+    return;
+  }
+  res.json(task);
+});
+
+app.delete("/api/tasks/:id", requireUser, async (req, res) => {
+  const removed = await deleteTask(String(req.params.id), req.user!);
+  if (!removed) {
+    res.status(404).json({ error: "Task not found" });
     return;
   }
   res.status(204).end();
@@ -287,6 +423,7 @@ configureSessionStore({
 });
 
 await init();
+await initTasks();
 await initKeys();
 await initAccounts();
 await initSessions();

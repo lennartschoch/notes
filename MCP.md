@@ -248,7 +248,7 @@ account.
 
 | Tool                  | What it does                                                                                      |
 | --------------------- | ------------------------------------------------------------------------------------------------- |
-| `whoami`              | Which user this connection acts as, and how many notes that can see                               |
+| `whoami`              | Which user this connection acts as, and how many notes and tasks it can see                       |
 | `list_notes`          | Titles, ids, visibility and versions, newest first (`limit`/`offset`/`visibility`)                |
 | `read_note`           | One note as numbered lines, a page at a time (`from`/`lines`)                                     |
 | `search_notes`        | Matching lines inside visible notes, plain text or regex, with context lines                      |
@@ -256,10 +256,16 @@ account.
 | `type_in_note`        | Types at the agent's caret: words, one word, pasted text, a link                                  |
 | `update_note`         | Replace a whole note                                                                              |
 | `append_to_note`      | Add markdown to the end, optionally under a new `##` heading                                      |
-| `start_todo_list`     | Turn a note into a to-do list, or start one (`name`, `content`)                                   |
 | `replace_in_note`     | Find/replace inside a note as plain text (`regex`) or a pattern, single match unless `all` is set |
 | `set_note_visibility` | Private ↔ public (owner only)                                                                     |
 | `delete_note`         | Delete permanently (owner only)                                                                   |
+| `list_tasks`          | Filter open/completed tasks by list, date window (`from`/`to`), overdue, starred, or linked note  |
+| `read_task`           | One task with schedule, recurrence, subtasks, notes, linked note, and version                     |
+| `create_task`         | Create a scheduled or backlog task (date, optional time + duration, recurrence, subtasks, etc.)   |
+| `update_task`         | Patch any task field with optional optimistic `version`                                           |
+| `reschedule_task`     | Move `dueDate` / `dueTime` / `durationMinutes` or unschedule (`dueDate: null`)                    |
+| `complete_task`       | Complete or reopen a task; completing a recurring task automatically creates the next occurrence  |
+| `delete_task`         | Delete a task permanently (owner only)                                                            |
 
 Permissions are the app's, enforced per call: everyone who can see a note may
 edit it, only the owner may change visibility or delete it. Editing a public
@@ -309,33 +315,19 @@ so sending the same call again without a version applies the change to the new
 text. A whole-document `update_note` deliberately gets no such advice - re-sending
 it would overwrite whatever the other person wrote.
 
-## To-do lists
+## Tasks
 
-A note whose first line is `# Todo · name` is a rolling to-do list: open items at
-the top, and everything ever ticked filed under a `## YYYY-MM-DD` heading for the
-day it was ticked.
+Tasks live alongside notes in `tasks.json` (override with `TASKS_DATA_FILE`) and
+appear in the web UI under **Tasks** (Agenda, Day, and Week calendar views).
+They follow the same ownership and `private` / `public` sharing rules as notes.
 
-Ticking a box is the whole edit an agent makes to that shape — change `- [ ]` to
-`- [x]` and nothing else. The app files the item for you, as the write is saved:
-it moves under the heading for its day, and emptying a box brings it back out of
-the day it was filed in. So do not move items between day headings yourself, do
-not write those headings, and do not be surprised when a read shows your edit
-where you did not leave it — that is the list tidying itself. A note that arrives
-with several ticked items has them all filed by the same rule, and a note without
-the `Todo` line is never touched.
-
-"Today" is the day on the app's own clock, the server's local date — the same
-calendar the person using the app is on, which is what the web editor files under
-too.
-
-An ordinary note becomes a list through `start_todo_list`: its lines become open
-items and its first line becomes the `# Todo · name` heading. Give it the `id` of
-a note you can already see, or none to make the note as well. What a list is
-called belongs to the person who owns it — launching a list again changes nothing,
-rather than renaming it.
-
-A write that arrives with a `## date` heading the note did not have is saved all
-the same, and answered with a line saying the list writes those itself.
+A task carries an optional calendar `dueDate` (`YYYY-MM-DD`), optional wall-clock
+`dueTime` (`HH:mm`) and `durationMinutes` for time-blocking on the Day/Week
+grid, optional `recurrence` (`daily`, `weekly` with `byWeekday`, `monthly`,
+`yearly`, optional `until`), `priority`, `starred`, `list` category, `subtasks`,
+and an optional `linkedNoteId`. Completing a recurring task via `complete_task`
+marks the current instance done and automatically creates the next scheduled
+occurrence.
 
 ## Being seen as an agent
 
@@ -371,6 +363,8 @@ Clients that attach context instead of calling tools get the same data:
 - `notes://index` — every visible note with title, id, visibility and version
 - `note://{id}` — one note as markdown, whole and unnumbered: resources are
   context to attach, not a window to work from, so they carry no caret
+- `tasks://index` — every open visible task sorted by schedule and priority
+- `task://{id}` — one task with schedule, recurrence, subtasks and version
 
 After any change, every open session is told (`notifications/resources/updated`
 plus a resource list change), so an agent that keeps the index attached learns

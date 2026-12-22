@@ -81,6 +81,21 @@ export function noteChanged(noteId: string): void {
   }
 }
 
+export function taskChanged(taskId: string): void {
+  const uri = `task://${taskId}`;
+  for (const session of sessions.values()) {
+    try {
+      session.server.server.notification({
+        method: "notifications/resources/updated",
+        params: { uri },
+      });
+      session.server.sendResourceListChanged();
+    } catch {
+      // Not ready for notifications.
+    }
+  }
+}
+
 // Sessions whose client vanished (crashed agent, missed DELETE) are closed once
 // they have been quiet for idleMs.
 export async function expireIdleSessions(idleMs: number): Promise<void> {

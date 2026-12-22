@@ -60,22 +60,7 @@ function noteId(text: string): string {
   return String(match?.[1]);
 }
 
-// The markdown the server holds for a note, read the way the web app reads it.
-async function savedContent(
-  request: APIRequestContext,
-  email: string,
-  id: string,
-): Promise<string> {
-  const response = await request.get(`/api/notes/${id}`, {
-    headers: { "x-dev-user-email": email },
-  });
-  expect(response.ok()).toBe(true);
-  return String((await response.json()).content);
-}
-
-// A to-do list files ticked items under a heading named for the day they were
-// ticked, which is a local date, so the spec expects the heading the server
-// writes rather than inventing one.
+// Local ISO calendar date for scheduled task assertions.
 function isoDate(date: Date): string {
   const month = `${date.getMonth() + 1}`.padStart(2, "0");
   const day = `${date.getDate()}`.padStart(2, "0");
@@ -101,9 +86,15 @@ test.describe("MCP server", () => {
           "update_note",
           "append_to_note",
           "replace_in_note",
-          "start_todo_list",
           "set_note_visibility",
           "delete_note",
+          "list_tasks",
+          "read_task",
+          "create_task",
+          "update_task",
+          "reschedule_task",
+          "complete_task",
+          "delete_task",
         ]),
       );
 
@@ -112,6 +103,9 @@ test.describe("MCP server", () => {
 
       const index = await client.readResource({ uri: "notes://index" });
       expect(index.contents[0]?.mimeType).toBe("text/plain");
+
+      const tasksIndex = await client.readResource({ uri: "tasks://index" });
+      expect(tasksIndex.contents[0]?.mimeType).toBe("text/plain");
 
       expect(client.getInstructions()).toContain("version");
     } finally {
@@ -326,151 +320,74 @@ test.describe("MCP server", () => {
     }
   });
 
-  test("files a ticked item on the day an agent ticked it, with no editor open", async ({
-    request,
-  }) => {
-    // A to-do list keeps its ticked items under a heading for the day they were
-    // ticked. That rule used to live only in the web editor, so an agent's tick
-    // left the item in the open list — and the next person to type in the note
-    // filed it under their own day. One identity, one note, no browser.
-    const agent = await connectAsAgent(ALICE);
-    const stored = (note: string) => savedContent(request, ALICE, note);
-
+  test("manages scheduled, recurring, and shared tasks over MCP", async () => {
+    const alice = await connectAsAgent(ALICE);
+    const bob = await connectAs(BOB);
     try {
-      const created = await call(agent, "create_note", {
-        content: `# Todo · Desk ${run}\n\n- [ ] fix the lamp\n- [x] clear the drawers\n`,
+      const created = await call(alice, "create_task", {
+        title: `Weekly review ${run}`,
+        notes: "Check sprint notes and calendar",
+        dueDate: TODAY,
+        dueTime: "10:00",
+        durationMinutes: 45,
+        recurrence: { freq: "weekly", interval: 1 },
+        priority: "high",
+        starred: true,
+        list: "Work",
+        subtasks: [{ title: "Review metrics" }, { title: "Clear inbox" }],
       });
-      expect(created.isError).toBeUndefined();
-      const id = noteId(out(created));
+      const createdText = out(created);
+      expect(createdText).toContain(`Weekly review ${run}`);
+      const idMatch = /id: ([0-9a-f-]{36})/.exec(createdText);
+      expect(idMatch).not.toBeNull();
+      const id = String(idMatch?.[1]);
 
-      // The tick that arrived with the note was filed on the way in.
-      expect(await stored(id)).toBe(
-        `# Todo · Desk ${run}\n\n- [ ] fix the lamp\n\n## ${TODAY}\n\n- [x] clear the drawers`,
-      );
+      // Private by default: Bob cannot read it.
+      const bobHidden = await call(bob, "read_task", { id });
+      expect(bobHidden.isError).toBe(true);
 
-      // Ticking the other item is a whole edit by itself: nobody has to open
-      // the note in a browser for the item to land on the day it was ticked.
-      const ticked = await call(agent, "replace_in_note", {
+      // List and read as Alice, plus resource access.
+      const listed = await call(alice, "list_tasks", { list: "Work" });
+      expect(out(listed)).toContain(`Weekly review ${run}`);
+      const readRes = await alice.readResource({ uri: `task://${id}` });
+      expect(readRes.contents[0]?.text).toContain("Review metrics");
+
+      // Reschedule and share publicly so Bob can complete it.
+      const rescheduled = await call(alice, "reschedule_task", {
         id,
-        find: "- [ ] fix the lamp",
-        replacement: "- [x] fix the lamp",
+        dueDate: TODAY,
+        dueTime: "14:30",
+        durationMinutes: 60,
       });
-      expect(out(ticked)).toContain("\u2192 v1");
-      expect(await stored(id)).toBe(
-        `# Todo · Desk ${run}\n\n## ${TODAY}\n\n- [x] clear the drawers\n- [x] fix the lamp`,
-      );
+      expect(out(rescheduled)).toContain("14:30 (60m)");
 
-      // And emptying a box brings the item back out of the day it filed in.
-      const reopened = await call(agent, "replace_in_note", {
+      const shared = await call(alice, "update_task", {
         id,
-        find: "- [x] fix the lamp",
-        replacement: "- [ ] fix the lamp",
+        visibility: "public",
       });
-      expect(out(reopened)).toContain("\u2192 v2");
-      expect(await stored(id)).toBe(
-        `# Todo · Desk ${run}\n\n- [ ] fix the lamp\n\n## ${TODAY}\n\n- [x] clear the drawers`,
-      );
+      expect(out(shared)).toContain("visibility: public");
 
-      await call(agent, "delete_note", { id });
+      // Bob can complete a shared recurring task -> spawns next week's occurrence.
+      const done = await call(bob, "complete_task", { id });
+      const doneText = out(done);
+      expect(doneText).toContain("Completed");
+      expect(doneText).toContain("Next recurring occurrence created");
+      const nextIdMatch =
+        /Next recurring occurrence created:\nid: ([0-9a-f-]{36})/.exec(
+          doneText,
+        );
+      expect(nextIdMatch).not.toBeNull();
+      const nextId = String(nextIdMatch?.[1]);
+
+      // Bob cannot delete Alice's task; Alice can clean up both occurrences.
+      const bobDelete = await call(bob, "delete_task", { id });
+      expect(bobDelete.isError).toBe(true);
+
+      await call(alice, "delete_task", { id });
+      await call(alice, "delete_task", { id: nextId });
     } finally {
-      await agent.close();
-    }
-  });
-
-  test("launches a to-do list, then keeps its own end of the bargain", async ({
-    request,
-  }) => {
-    // The shape of a list used to be something an agent could only imitate by
-    // hand: the heading that makes a note a list, the open items, the day
-    // headings. Now one call launches it, and the edits after it are ordinary.
-    const agent = await connectAsAgent(ALICE);
-    try {
-      const created = await call(agent, "create_note", {
-        content: `buy milk\nbook the mover`,
-      });
-      const id = noteId(out(created));
-
-      const launched = await call(agent, "start_todo_list", {
-        id,
-        name: `Errands ${run}`,
-      });
-      expect(out(launched)).toContain("\u2192 v1");
-      expect(await savedContent(request, ALICE, id)).toBe(
-        `# Todo · Errands ${run}\n\n- [ ] buy milk\n- [ ] book the mover`,
-      );
-
-      // Launching is not renaming: the name a list was given stays put.
-      const again = await call(agent, "start_todo_list", {
-        id,
-        name: "Renamed",
-      });
-      expect(out(again)).toContain("already the to-do list");
-      expect(out(again)).toContain(`"Errands ${run}"`);
-      expect(await savedContent(request, ALICE, id)).toContain(
-        `# Todo · Errands ${run}`,
-      );
-
-      // Half a call is refused rather than quietly ignored.
-      const mixed = await call(agent, "start_todo_list", {
-        id,
-        content: "and a lightbulb",
-      });
-      expect(mixed.isError).toBe(true);
-      expect(out(mixed)).toContain("only applies to a new list");
-
-      // Ticking a box is the whole edit, and the list files the item itself.
-      expect(
-        out(
-          await call(agent, "replace_in_note", {
-            id,
-            find: "- [ ] buy milk",
-            replacement: "- [x] buy milk",
-          }),
-        ),
-      ).toContain("\u2192 v2");
-      expect(await savedContent(request, ALICE, id)).toBe(
-        `# Todo · Errands ${run}\n\n- [ ] book the mover\n\n## ${TODAY}\n\n- [x] buy milk`,
-      );
-
-      // A day heading an agent wrote for itself is answered with the rule.
-      const handFiled = await call(agent, "update_note", {
-        id,
-        content: `# Todo · Errands ${run}\n\n- [ ] book the mover\n\n## 2019-04-01\n\n- [x] buy milk`,
-      });
-      expect(out(handFiled)).toContain("writes its own");
-
-      await call(agent, "delete_note", { id });
-    } finally {
-      await agent.close();
-    }
-  });
-
-  test("starts a list that does not have a note yet", async ({ request }) => {
-    const agent = await connectAsAgent(ALICE);
-    try {
-      const created = await call(agent, "start_todo_list", {
-        name: `Bin day ${run}`,
-        content: "sharpen the shears\ncancel the gym",
-      });
-      expect(out(created)).toContain(`Created to-do list "Bin day ${run}"`);
-      const id = noteId(out(created));
-      expect(await savedContent(request, ALICE, id)).toBe(
-        `# Todo · Bin day ${run}\n\n- [ ] sharpen the shears\n- [ ] cancel the gym`,
-      );
-
-      // Ask for nothing and you get what the app offers by default: its name for
-      // an unnamed list, and one empty item to type into.
-      const blank = await call(agent, "start_todo_list", {});
-      expect(out(blank)).toContain(`Created to-do list "My to-dos"`);
-      const blankId = noteId(out(blank));
-      expect(await savedContent(request, ALICE, blankId)).toBe(
-        `# Todo · My to-dos\n\n- [ ] `,
-      );
-
-      await call(agent, "delete_note", { id });
-      await call(agent, "delete_note", { id: blankId });
-    } finally {
-      await agent.close();
+      await alice.close();
+      await bob.close();
     }
   });
 

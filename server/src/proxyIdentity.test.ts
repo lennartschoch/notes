@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { proxyIdentityProvider, resolveIdentity, type Credentials } from "./auth.js";
+import {
+  proxyIdentityProvider,
+  resolveIdentity,
+  type Credentials,
+} from "./auth.js";
 
 // The trusted-reverse-proxy identity: Authelia authenticates a person and Caddy
 // copies the email into `Remote-Email`, but a header alone proves nothing, so the

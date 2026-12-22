@@ -112,6 +112,7 @@ Everything the app remembers is in `/data`, and `/data` is a named volume
 | File            | Holds                                                      |
 | --------------- | ---------------------------------------------------------- |
 | `notes.json`    | the notes: markdown, owner, version                        |
+| `tasks.json`    | scheduled & backlog tasks: dates, times, recurrence, lists |
 | `accounts.json` | accounts — email, name, and a **hash** of each password    |
 | `sessions.json` | **hashes** of the outstanding session cookies, with device |
 | `keys.json`     | **hashes** of the API keys, with name and last characters  |
@@ -184,7 +185,7 @@ server/        Express app: REST API, MCP endpoint, live sync, push, credentials
   src/mcp/     the MCP server: tools, resources, sessions, cursors
   src/cli/     the accounts command line
 client/        React SPA: editor, live cursors, sign-in, account and agent panels
-shared/        note shapes, todo parsing, and the three-way merge both sides use
+shared/        note & task shapes, calendar/recurrence rules, and three-way merge
 e2e/           Playwright specs
 Dockerfile     one image: build stage and runtime stage
 ```

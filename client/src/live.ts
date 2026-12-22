@@ -5,6 +5,7 @@ import type {
   LiveNoteSnapshot,
   LiveServerMessage,
   PresenceState,
+  Task,
 } from "shared";
 
 // The client side of the live channel. One socket per tab: it subscribes to
@@ -21,6 +22,8 @@ export interface LiveHandlers {
   gone(noteId: string): void;
   presence(noteId: string, editors: LiveEditor[]): void;
   cursor(noteId: string, cursor: LiveCursor): void;
+  task?(task: Task): void;
+  taskGone?(taskId: string): void;
   status(status: LiveStatus): void;
 }
 
@@ -101,6 +104,9 @@ export function createLive(initialHandlers: LiveHandlers): LiveSocket {
         handlers.presence(message.noteId, message.editors);
       else if (message.type === "cursor")
         handlers.cursor(message.noteId, message.cursor);
+      else if (message.type === "task") handlers.task?.(message.task);
+      else if (message.type === "task_gone")
+        handlers.taskGone?.(message.taskId);
     };
     ws.onclose = () => {
       if (socket !== ws) return;

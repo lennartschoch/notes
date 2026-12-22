@@ -1,3 +1,5 @@
+import type { Task } from "./tasks.js";
+
 // The live-editing protocol spoken on the /ws WebSocket between the server
 // and the web client. Kept in `shared` so both ends agree on the shape of
 // every frame: the client subscribes to notes it has open and reports its
@@ -102,4 +104,8 @@ export type LiveServerMessage =
   // Who currently has this note open.
   | { type: "presence"; noteId: string; editors: LiveEditor[] }
   // A peer's caret moved in this note.
-  | { type: "cursor"; noteId: string; cursor: LiveCursor };
+  | { type: "cursor"; noteId: string; cursor: LiveCursor }
+  // A task was created or updated (sent to connections allowed to view it).
+  | { type: "task"; task: Task }
+  // A task was deleted or became private to another owner.
+  | { type: "task_gone"; taskId: string };
