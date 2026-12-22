@@ -55,7 +55,28 @@ test("a deletion on one side survives an edit elsewhere on the other", () => {
   });
 });
 
-test("two different edits to the same line are a real conflict", () => {
+test("merges edits to adjacent lines without a false conflict", () => {
+  const base = "a\nb\nc\nd\ne";
+  const result = merge3(base, "a\nB\nc\nd\ne", "a\nb\nC\nD\ne");
+  assert.deepEqual(result, { status: "merged", content: "a\nB\nC\nD\ne" });
+});
+
+test("merges non-overlapping inline edits within the same paragraph", () => {
+  const base = "The quick brown fox jumps over the lazy dog";
+  const mine = "The fast brown fox jumps over the lazy dog";
+  const theirs = "The quick brown fox jumps over the sleepy dog";
+  assert.deepEqual(merge3(base, mine, theirs), {
+    status: "merged",
+    content: "The fast brown fox jumps over the sleepy dog",
+  });
+
+  assert.deepEqual(merge3("Hello world", "Hey! Hello world", "Hello world!"), {
+    status: "merged",
+    content: "Hey! Hello world!",
+  });
+});
+
+test("two different rewrites of the exact same text are a real conflict", () => {
   const base = "a\nb\nc";
   const result = merge3(base, "a\nmine\nc", "a\ntheirs\nc");
   assert.deepEqual(result, { status: "conflict", reason: "overlap" });
@@ -63,8 +84,6 @@ test("two different edits to the same line are a real conflict", () => {
 
 test("different insertions on opposite sides of an anchor merge", () => {
   const result = merge3("middle", "top\nmiddle", "middle\nbottom-ish");
-  // The insertions land on either side of the same anchor, so each becomes
-  // its own region.
   assert.deepEqual(result, {
     status: "merged",
     content: "top\nmiddle\nbottom-ish",
@@ -73,13 +92,6 @@ test("different insertions on opposite sides of an anchor merge", () => {
 
 test("different insertions at the very same spot are a real conflict", () => {
   const result = merge3("middle", "top\nmiddle", "above\nmiddle");
-  assert.deepEqual(result, { status: "conflict", reason: "overlap" });
-});
-
-test("rewrites that overlap the same lines conflict", () => {
-  const base = "a\nb\nc\nd\ne";
-  // Both sides rewrote the middle with nothing unchanged in between.
-  const result = merge3(base, "a\nB\nc\nd\ne", "a\nb\nC\nD\ne");
   assert.deepEqual(result, { status: "conflict", reason: "overlap" });
 });
 

@@ -4,11 +4,12 @@
 # so a single container is the whole app: no separate web server, no nginx.
 #
 # Multi-stage: the builder needs Vite/Tailwind/TypeScript (all devDependencies),
-# the runtime only needs express + cors. node:22-bookworm-slim is multi-arch,
-# so this builds and runs natively on the Pi's arm64.
+# the runtime only needs Express and Node's built-in SQLite.
+# node:24-bookworm-slim is multi-arch, so this builds and runs natively on the
+# Pi's arm64 with zero native addons to compile.
 
 # ── Build ────────────────────────────────────────────────────────────────
-FROM node:22-bookworm-slim AS build
+FROM node:24-bookworm-slim AS build
 
 WORKDIR /app
 
@@ -25,7 +26,7 @@ COPY . .
 RUN npm run build
 
 # ── Runtime ──────────────────────────────────────────────────────────────
-FROM node:22-bookworm-slim AS runtime
+FROM node:24-bookworm-slim AS runtime
 
 ENV NODE_ENV=production
 WORKDIR /app

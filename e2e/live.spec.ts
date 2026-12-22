@@ -24,7 +24,7 @@ async function appendToNote(page: Page, text: string) {
   await page.keyboard.insertText(text);
 }
 
-test("live sync pushes edits, deletions and presence without polling", async ({
+test("live sync merges concurrent edits, preserves per-user undo, and pushes deletions without polling", async ({
   browser,
 }) => {
   test.setTimeout(90_000);
@@ -65,7 +65,7 @@ test("live sync pushes edits, deletions and presence without polling", async ({
     });
 
     await test.step("pushes an edit to the other user without a poll", async () => {
-      // The periodic refresh runs every 15s; a live push must land well
+      // The periodic refresh runs every 15s; a live CRDT push must land well
       // inside this timeout even if neither page is woken or reloaded.
       await appendToNote(alicePage, " hello from alice");
       await expect(editor(bobPage)).toContainText("hello from alice", {
@@ -73,41 +73,56 @@ test("live sync pushes edits, deletions and presence without polling", async ({
       });
     });
 
-    await test.step("conflicts overlapping saves and lets the user keep theirs", async () => {
-      // Delay Alice's save so Bob's lands first: both edits rewrote the
-      // same (final) line, so this is a real conflict, not a false one.
-      let delayed = false;
-      await aliceContext.route(/\/api\/notes\/[^/]+$/, async (route) => {
-        if (route.request().method() === "PUT" && !delayed) {
-          delayed = true;
-          await new Promise((resolve) => setTimeout(resolve, 1_500));
-        }
-        await route.continue();
+    await test.step("merges simultaneous edits on the same line without losing either user's work", async () => {
+      // Wait past Y.UndoManager's 500ms capture window so the upcoming edit
+      // forms its own undo group distinct from creating the note title.
+      await alicePage.waitForTimeout(600);
+
+      // Position Alice at the start and Bob at the end of the exact same line,
+      // then type concurrently. Yjs merges both edits without any conflict.
+      await editor(alicePage).click();
+      await alicePage.keyboard.press("Control+Home");
+      await editor(bobPage).click();
+      await bobPage.keyboard.press("Control+End");
+
+      await Promise.all([
+        alicePage.keyboard.insertText("alice-prefix "),
+        bobPage.keyboard.insertText(" bob-suffix"),
+      ]);
+
+      await expect(editor(alicePage)).toContainText("alice-prefix", {
+        timeout: 5_000,
       });
-
-      await appendToNote(alicePage, " alice wins");
-      await appendToNote(bobPage, " bob types too");
-
-      await expect(alicePage.locator('[aria-live="polite"]')).toHaveText(
-        "Changed elsewhere",
-        { timeout: 10_000 },
-      );
-
-      // The explicit override: Alice's text replaces the server copy, and
-      // Bob sees the result live instead of stale data.
-      await alicePage.getByRole("button", { name: "Keep mine" }).click();
+      await expect(editor(alicePage)).toContainText("bob-suffix", {
+        timeout: 5_000,
+      });
+      await expect(editor(bobPage)).toContainText("alice-prefix", {
+        timeout: 5_000,
+      });
+      await expect(editor(bobPage)).toContainText("bob-suffix", {
+        timeout: 5_000,
+      });
       await expect(alicePage.locator('[aria-live="polite"]')).toHaveText(
         "Saved",
-        { timeout: 10_000 },
       );
-      await expect(editor(bobPage)).toContainText("alice wins", {
-        timeout: 4_000,
-      });
-      await expect(editor(bobPage)).not.toContainText("bob types too", {
-        timeout: 4_000,
-      });
+      await expect(bobPage.locator('[aria-live="polite"]')).toHaveText("Saved");
+    });
 
-      await aliceContext.unroute(/\/api\/notes\/[^/]+$/);
+    await test.step("per-user undo reverts only the local user's edit and keeps the peer's edit", async () => {
+      await editor(alicePage).click();
+      await alicePage
+        .getByRole("button", { name: "Undo", exact: true })
+        .click();
+      await expect(editor(alicePage)).not.toContainText("alice-prefix", {
+        timeout: 5_000,
+      });
+      await expect(editor(alicePage)).toContainText(NOTE_TITLE);
+      await expect(editor(alicePage)).toContainText("bob-suffix");
+      await expect(editor(bobPage)).not.toContainText("alice-prefix", {
+        timeout: 5_000,
+      });
+      await expect(editor(bobPage)).toContainText(NOTE_TITLE);
+      await expect(editor(bobPage)).toContainText("bob-suffix");
     });
 
     await test.step("pushes a deletion to the other user without a poll", async () => {

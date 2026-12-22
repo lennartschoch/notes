@@ -8,7 +8,6 @@ import {
   useState,
 } from "react";
 import {
-  AlertTriangle,
   Bell,
   BellOff,
   Bot,
@@ -50,8 +49,11 @@ import { caretLabel } from "./carets";
 import { usedAgo } from "./format";
 import { useVisualViewport } from "./hooks/useVisualViewport";
 import { createLive, idleLiveHandlers, type LiveStatus } from "./live";
-import { mergePendingChanges } from "./pendingChanges";
-import { createSyncQueue, type SyncQueueEvents } from "./syncQueue";
+import {
+  createYjsNoteSession,
+  type YjsNoteSession,
+  type YjsSyncStatus,
+} from "./yjsNote";
 import {
   disablePush,
   enablePush,
@@ -63,8 +65,9 @@ import {
 const MarkdownEditor = lazy(() => import("./components/MarkdownEditor"));
 
 const REFRESH_INTERVAL_MS = 15000;
+const TYPING_IDLE_MS = 4000;
 
-type SaveStatus = "idle" | "saving" | "saved" | "offline" | "error";
+type SaveStatus = YjsSyncStatus | "error";
 type Pane = "list" | "editor";
 type Section = "notes" | "tasks";
 
@@ -126,19 +129,18 @@ function previewFor(content: string): string {
   return rest.slice(0, 80);
 }
 
-const idleEvents: SyncQueueEvents = {
-  saved: () => {},
-  conflicted: () => {},
-  noteVersion: () => {},
-  gone: () => {},
-  status: () => {},
-};
-
-const TYPING_IDLE_MS = 4000;
-
 function initialsFor(email: string): string {
   const local = email.split("@")[0] ?? email;
   return local.slice(0, 2).toUpperCase();
+}
+
+function purgeLocalNoteDb(noteId: string): void {
+  if (typeof indexedDB === "undefined") return;
+  try {
+    indexedDB.deleteDatabase(`notes-yjs-v1:${noteId}`);
+  } catch {
+    // Best-effort cleanup.
+  }
 }
 
 export default function App() {
@@ -165,13 +167,16 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(
     initialRoute.noteId,
   );
-  const [draft, setDraft] = useState("");
-  const [status, setStatus] = useState<SaveStatus>("idle");
+  const [statusForNote, setStatusForNote] = useState<{
+    noteId: string | null;
+    status: SaveStatus;
+  }>({ noteId: null, status: "idle" });
+  const [globalError, setGlobalError] = useState(false);
   const [loading, setLoading] = useState(true);
   const [pane, setPane] = useState<Pane>(initialRoute.pane);
   const [searchQuery, setSearchQuery] = useState("");
   const [quickOpen, setQuickOpen] = useState(false);
-  const [autoFocusTrigger, setAutoFocusTrigger] = useState(0);
+  const [autoFocusNoteId, setAutoFocusNoteId] = useState<string | null>(null);
 
   const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [creatingTaskDefaults, setCreatingTaskDefaults] =
@@ -181,8 +186,6 @@ export default function App() {
   const [via, setVia] = useState<MeInfo["via"] | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
   const [needSignIn, setNeedSignIn] = useState(false);
-  const [conflictedIds, setConflictedIds] = useState<Set<string>>(new Set());
-  const [editorRevision, setEditorRevision] = useState(0);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [liveEditors, setLiveEditors] = useState<Record<string, LiveEditor[]>>(
     {},
@@ -193,29 +196,45 @@ export default function App() {
   const [liveStatus, setLiveStatus] = useState<LiveStatus>("connecting");
   const [keysOpen, setKeysOpen] = useState(false);
 
+  const [readySession, setReadySession] = useState<YjsNoteSession | null>(null);
+
   const refreshing = useRef(false);
   const typingIdle = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialRouteNoteId = useRef(initialRoute.noteId);
-
-  const serverTruth = useRef(
-    new Map<string, { content: string; version: number }>(),
-  );
-  const rememberServer = useCallback((list: Note[]) => {
-    for (const note of list) {
-      serverTruth.current.set(note.id, {
-        content: note.content,
-        version: note.version,
-      });
-    }
-  }, []);
+  const activeSessionRef = useRef<YjsNoteSession | null>(null);
+  const liveStatusRef = useRef<LiveStatus>(liveStatus);
 
   const notesRef = useRef(notes);
   const selectedIdRef = useRef(selectedId);
-  const draftRef = useRef(draft);
+
+  const status: SaveStatus = globalError
+    ? "error"
+    : statusForNote.noteId === selectedId
+      ? statusForNote.status
+      : "idle";
+
+  const statusRef = useRef<SaveStatus>(status);
+
+  const setStatus = useCallback(
+    (next: SaveStatus, forNoteId?: string | null) => {
+      if (next === "error") {
+        setGlobalError(true);
+        return;
+      }
+      setGlobalError(false);
+      setStatusForNote({
+        noteId: forNoteId !== undefined ? forNoteId : selectedIdRef.current,
+        status: next,
+      });
+    },
+    [],
+  );
+
   useEffect(() => {
     notesRef.current = notes;
     selectedIdRef.current = selectedId;
-    draftRef.current = draft;
+    liveStatusRef.current = liveStatus;
+    statusRef.current = status;
   });
 
   const pushHistory = useCallback(
@@ -249,7 +268,6 @@ export default function App() {
         const found = notesRef.current.find((n) => n.id === next.noteId);
         if (found) {
           setSelectedId(found.id);
-          setDraft(found.content);
         }
       }
     };
@@ -257,93 +275,34 @@ export default function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  const bumpRevision = useCallback(() => {
-    setEditorRevision((revision) => revision + 1);
-  }, []);
-
-  const dropConflicted = useCallback((id: string) => {
-    setConflictedIds((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
-    });
-  }, []);
-
-  const saveLanded = useCallback(
-    (note: Note, displayContent: string) => {
-      serverTruth.current.set(note.id, {
-        content: note.content,
-        version: note.version,
-      });
-      setNotes((prev) =>
-        prev.map((n) =>
-          n.id === note.id ? { ...note, content: displayContent } : n,
-        ),
-      );
-      if (
-        selectedIdRef.current === note.id &&
-        displayContent === note.content &&
-        draftRef.current !== note.content
-      ) {
-        setDraft(note.content);
-        bumpRevision();
-      }
-    },
-    [bumpRevision],
-  );
-
-  const queue = useMemo(() => createSyncQueue(idleEvents), []);
   const live = useMemo(() => createLive(idleLiveHandlers), []);
-
-  useEffect(() => {
-    queue.setEvents({
-      saved: saveLanded,
-      conflicted: (id) => setConflictedIds((prev) => new Set(prev).add(id)),
-      noteVersion: (id, version) =>
-        setNotes((prev) =>
-          prev.map((n) => (n.id === id ? { ...n, version } : n)),
-        ),
-      gone: (id) =>
-        setConflictedIds((prev) => {
-          if (!prev.has(id)) return prev;
-          const next = new Set(prev);
-          next.delete(id);
-          return next;
-        }),
-      status: (syncStatus) => setStatus(syncStatus),
-    });
-  }, [queue, saveLanded]);
 
   useEffect(() => {
     live.setHandlers({
       note: (remote) => {
-        serverTruth.current.set(remote.id, {
-          content: remote.content,
-          version: remote.version,
-        });
         setNotes((prev) => {
-          const display = {
-            ...remote,
-            content: queue.get(remote.id)?.content ?? remote.content,
-          };
+          const isOpenOffline =
+            selectedIdRef.current === remote.id &&
+            statusRef.current === "offline";
           if (!prev.some((n) => n.id === remote.id)) {
-            return [display, ...prev];
+            return [remote, ...prev];
           }
-          return prev.map((n) => (n.id === remote.id ? display : n));
+          return prev.map((n) => {
+            if (n.id !== remote.id) return n;
+            // Preserve the local sidebar preview while editing offline until
+            // Yjs reconnects and reconciles.
+            return isOpenOffline ? { ...remote, content: n.content } : remote;
+          });
         });
-        if (
-          selectedIdRef.current === remote.id &&
-          !queue.has(remote.id) &&
-          draftRef.current !== remote.content
-        ) {
-          setDraft(remote.content);
-          bumpRevision();
-        }
       },
       gone: (id) => {
-        queue.drop(id);
-        dropConflicted(id);
+        if (activeSessionRef.current?.noteId === id) {
+          activeSessionRef.current.destroyAndPurge();
+          activeSessionRef.current = null;
+          setReadySession((prev) => (prev?.noteId === id ? null : prev));
+        } else {
+          purgeLocalNoteDb(id);
+        }
         setLiveEditors((prev) => {
           if (!(id in prev)) return prev;
           const next = { ...prev };
@@ -359,7 +318,6 @@ export default function App() {
         setNotes((prev) => prev.filter((n) => n.id !== id));
         if (selectedIdRef.current === id) {
           setSelectedId(null);
-          setDraft("");
           setStatus("idle");
           setPane("list");
         }
@@ -398,6 +356,24 @@ export default function App() {
           };
         });
       },
+      yjsSync: (noteId, payload) => {
+        if (activeSessionRef.current?.noteId === noteId) {
+          activeSessionRef.current.handleSync(payload);
+        }
+      },
+      yjsAwareness: (noteId, payload) => {
+        if (activeSessionRef.current?.noteId === noteId) {
+          activeSessionRef.current.handleAwareness(payload);
+        }
+      },
+      yjsAck: (noteId, clientSeq, serverVersion) => {
+        if (activeSessionRef.current?.noteId === noteId) {
+          activeSessionRef.current.handleAck(clientSeq, serverVersion);
+        }
+      },
+      open: () => {
+        activeSessionRef.current?.startSync();
+      },
       task: (remoteTask) => {
         setTasks((prev) => {
           const exists = prev.some((t) => t.id === remoteTask.id);
@@ -410,9 +386,15 @@ export default function App() {
       taskGone: (taskId) => {
         setTasks((prev) => prev.filter((t) => t.id !== taskId));
       },
-      status: setLiveStatus,
+      status: (nextStatus) => {
+        liveStatusRef.current = nextStatus;
+        setLiveStatus(nextStatus);
+        if (nextStatus === "offline") {
+          activeSessionRef.current?.handleSocketOffline();
+        }
+      },
     });
-  }, [live, queue, bumpRevision, dropConflicted, email]);
+  }, [live, email, setStatus]);
 
   useEffect(() => {
     if (!email) return;
@@ -425,19 +407,69 @@ export default function App() {
     };
   }, [live]);
 
+  // Own one Yjs CRDT + IndexedDB session for the currently selected note.
   useEffect(() => {
-    if (!selectedId || section !== "notes") return;
-    live.subscribe(selectedId);
+    if (!selectedId || section !== "notes" || !email) {
+      return;
+    }
+    const noteId = selectedId;
+    const session = createYjsNoteSession({
+      noteId,
+      email,
+      live,
+      isOffline: () => liveStatusRef.current === "offline",
+      onReady: () => {
+        if (activeSessionRef.current === session) {
+          setReadySession(session);
+        }
+      },
+      onStatus: (nextStatus) => {
+        if (activeSessionRef.current === session) {
+          setStatus(nextStatus, noteId);
+        }
+      },
+      onVersion: (version) => {
+        setNotes((prev) =>
+          prev.map((n) => (n.id === noteId ? { ...n, version } : n)),
+        );
+      },
+      onLocalEdit: () => {
+        live.setPresence(noteId, "editing");
+        if (typingIdle.current) clearTimeout(typingIdle.current);
+        typingIdle.current = setTimeout(() => {
+          typingIdle.current = null;
+          live.setPresence(noteId, "viewing");
+        }, TYPING_IDLE_MS);
+      },
+    });
+
+    activeSessionRef.current = session;
+    session.startSync();
+    if (session.isReady()) {
+      queueMicrotask(() => {
+        if (activeSessionRef.current === session) {
+          setReadySession(session);
+        }
+      });
+    }
+
     return () => {
-      live.unsubscribe(selectedId);
+      if (typingIdle.current) {
+        clearTimeout(typingIdle.current);
+        typingIdle.current = null;
+      }
+      if (activeSessionRef.current === session) {
+        activeSessionRef.current = null;
+      }
+      session.destroy();
       setLiveCarets((prev) => {
-        if (!(selectedId in prev)) return prev;
+        if (!(noteId in prev)) return prev;
         const next = { ...prev };
-        delete next[selectedId];
+        delete next[noteId];
         return next;
       });
     };
-  }, [live, selectedId, section]);
+  }, [selectedId, section, email, live, setStatus]);
 
   const refresh = useCallback(async () => {
     if (refreshing.current) return;
@@ -447,28 +479,35 @@ export default function App() {
         api.list(),
         api.listTasks().catch(() => null),
       ]);
-      rememberServer(list);
       const selected = selectedIdRef.current;
-      if (selected && !queue.has(selected)) {
-        const remote = list.find((note) => note.id === selected);
-        if (remote && remote.content !== draftRef.current) {
-          setDraft(remote.content);
-          bumpRevision();
+      const isOpenOffline = statusRef.current === "offline";
+      setNotes((prev) => {
+        const localSelected = selected
+          ? prev.find((n) => n.id === selected)
+          : undefined;
+        return list.map((note) =>
+          isOpenOffline && localSelected && note.id === selected
+            ? { ...note, content: localSelected.content }
+            : note,
+        );
+      });
+      if (selected && !list.some((note) => note.id === selected)) {
+        if (activeSessionRef.current?.noteId === selected) {
+          activeSessionRef.current.destroyAndPurge();
+          activeSessionRef.current = null;
+          setReadySession((prev) => (prev?.noteId === selected ? null : prev));
         }
+        setSelectedId(null);
+        setStatus("idle", null);
+        setPane("list");
       }
-      setNotes(
-        list.map((note) => {
-          const change = queue.get(note.id);
-          return change ? { ...note, content: change.content } : note;
-        }),
-      );
       if (taskList) setTasks([...taskList].sort(compareTasks));
     } catch {
-      // Keep the current state; the next focus or interval retries.
+      // Keep current state; the next focus or interval retries.
     } finally {
       refreshing.current = false;
     }
-  }, [bumpRevision, queue, rememberServer]);
+  }, [setStatus]);
 
   useEffect(() => {
     let cancelled = false;
@@ -490,27 +529,14 @@ export default function App() {
     Promise.all([api.list(), api.listTasks().catch(() => [] as Task[])])
       .then(([list, taskList]) => {
         if (cancelled) return;
-        rememberServer(list);
-        const stored = queue.restore();
-        const conflicted = stored.filter(
-          (change) => change.status === "conflicted",
-        );
-        if (conflicted.length > 0) {
-          setConflictedIds(new Set(conflicted.map((change) => change.id)));
-        }
-        const merged = mergePendingChanges(list, stored);
-        setNotes(merged);
+        setNotes(list);
         setTasks([...taskList].sort(compareTasks));
         const wanted = initialRouteNoteId.current
-          ? merged.find((n) => n.id === initialRouteNoteId.current)
+          ? list.find((n) => n.id === initialRouteNoteId.current)
           : undefined;
-        const first = wanted ?? merged[0];
+        const first = wanted ?? list[0];
         if (first) {
           setSelectedId(first.id);
-          setDraft(first.content);
-        }
-        if (stored.some((change) => change.status === "pending")) {
-          void queue.flush();
         }
       })
       .catch(() => setStatus("error"))
@@ -520,38 +546,37 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [queue, rememberServer]);
+  }, [setStatus]);
 
   useEffect(() => {
     function handleOnline() {
-      void queue.flush();
+      live.reconnectNow();
+      void refresh();
+    }
+    function handleOffline() {
+      live.handleOffline();
     }
     function handleWake() {
       if (document.visibilityState !== "visible") return;
-      void queue.flush();
+      live.reconnectNow();
       void refresh();
     }
     window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
     window.addEventListener("focus", handleWake);
     document.addEventListener("visibilitychange", handleWake);
     const retry = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
-      if (queue.hasActive()) void queue.flush();
       void refresh();
     }, REFRESH_INTERVAL_MS);
     return () => {
       window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
       window.removeEventListener("focus", handleWake);
       document.removeEventListener("visibilitychange", handleWake);
       window.clearInterval(retry);
     };
-  }, [queue, refresh]);
-
-  useEffect(() => {
-    return () => {
-      void queue.flush();
-    };
-  }, [queue]);
+  }, [live, refresh]);
 
   // Global Cmd/Ctrl+K quick switcher shortcut.
   useEffect(() => {
@@ -576,7 +601,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [setStatus]);
 
   async function togglePush() {
     if (pushEnabled) {
@@ -592,93 +617,22 @@ export default function App() {
     pushHistory(nextSection, selectedId, pane, nextTasksView);
   }
 
-  function handleChange(value: string) {
-    setDraft(value);
-    if (!selectedId) return;
+  const handlePreviewChange = useCallback((noteId: string, content: string) => {
+    const now = new Date().toISOString();
     setNotes((prev) =>
       prev.map((note) =>
-        note.id === selectedId ? { ...note, content: value } : note,
+        note.id === noteId ? { ...note, content, updatedAt: now } : note,
       ),
     );
-    const server = serverTruth.current.get(selectedId);
-    queue.schedule(
-      selectedId,
-      value,
-      server?.version ?? null,
-      server?.content ?? null,
-    );
-    live.setPresence(selectedId, "editing");
-    if (typingIdle.current) clearTimeout(typingIdle.current);
-    typingIdle.current = setTimeout(() => {
-      typingIdle.current = null;
-      live.setPresence(selectedId, "viewing");
-    }, TYPING_IDLE_MS);
-  }
+  }, []);
 
-  async function keepMine() {
-    const id = selectedId;
-    if (!id) return;
-    try {
-      const latest = await api.get(id);
-      serverTruth.current.set(id, {
-        content: latest.content,
-        version: latest.version,
-      });
-      dropConflicted(id);
-      setStatus("saving");
-      await queue.resolveConflictKeep(id, latest.version);
-    } catch {
-      setStatus("error");
-    }
-  }
-
-  async function selectNote(id: string) {
-    if (id !== selectedId) await queue.flush();
-
-    const change = queue.get(id);
-    let content: string | undefined;
-    let resetEditor = false;
-
-    if (change?.status === "conflicted") {
-      const discard = window.confirm(
-        "This note changed elsewhere. Discard your changes and load the latest?",
-      );
-      if (discard) {
-        try {
-          const latest = await api.get(id);
-          queue.drop(id);
-          dropConflicted(id);
-          serverTruth.current.set(id, {
-            content: latest.content,
-            version: latest.version,
-          });
-          setNotes((prev) =>
-            prev.map((note) => (note.id === id ? latest : note)),
-          );
-          content = latest.content;
-          resetEditor = true;
-        } catch {
-          setStatus("error");
-          return;
-        }
-      } else {
-        content = change.content;
-      }
-    } else {
-      const note = notes.find((n) => n.id === id);
-      if (!note) return;
-      content = note.content;
-    }
-
-    if (id === selectedId) {
-      if (resetEditor) {
-        setDraft(content ?? "");
-        bumpRevision();
-      }
-    } else {
+  function selectNote(id: string) {
+    const note = notes.find((n) => n.id === id);
+    if (!note) return;
+    setAutoFocusNoteId(null);
+    if (id !== selectedId) {
       setSelectedId(id);
-      setDraft(content ?? "");
-      setStatus(queue.hasActive() ? "offline" : "idle");
+      setStatus("idle");
     }
     setSection("notes");
     setPane("editor");
@@ -686,20 +640,18 @@ export default function App() {
   }
 
   async function createNote() {
-    await queue.flush();
     try {
       const note = await api.create("");
-      serverTruth.current.set(note.id, {
-        content: note.content,
-        version: note.version,
-      });
-      setNotes((prev) => [note, ...prev]);
+      setNotes((prev) =>
+        prev.some((existing) => existing.id === note.id)
+          ? prev
+          : [note, ...prev],
+      );
+      setAutoFocusNoteId(note.id);
       setSelectedId(note.id);
-      setDraft(note.content);
-      setStatus(queue.hasActive() ? "offline" : "idle");
+      setStatus("idle", note.id);
       setSection("notes");
       setPane("editor");
-      setAutoFocusTrigger((n) => n + 1);
       pushHistory("notes", note.id, "editor", tasksView);
     } catch {
       setStatus("error");
@@ -708,20 +660,24 @@ export default function App() {
 
   async function removeNote(id: string) {
     if (!window.confirm("Delete this note?")) return;
-    queue.drop(id);
-    dropConflicted(id);
     try {
       await api.remove(id);
     } catch {
       setStatus("error");
       return;
     }
+    if (activeSessionRef.current?.noteId === id) {
+      activeSessionRef.current.destroyAndPurge();
+      activeSessionRef.current = null;
+      setReadySession((prev) => (prev?.noteId === id ? null : prev));
+    } else {
+      purgeLocalNoteDb(id);
+    }
     const next = notes.filter((note) => note.id !== id);
     if (selectedId === id) {
       const first = next[0];
       setSelectedId(first?.id ?? null);
-      setDraft(first?.content ?? "");
-      setStatus(queue.hasActive() ? "offline" : "idle");
+      setStatus("idle");
       setPane("list");
       pushHistory("notes", null, "list", tasksView);
     }
@@ -734,10 +690,6 @@ export default function App() {
     const visibility = note.visibility === "private" ? "public" : "private";
     try {
       const updated = await api.setVisibility(note.id, visibility);
-      serverTruth.current.set(updated.id, {
-        content: updated.content,
-        version: updated.version,
-      });
       setNotes((prev) => prev.map((n) => (n.id === updated.id ? updated : n)));
     } catch {
       setStatus("error");
@@ -808,8 +760,6 @@ export default function App() {
     [tasks, selectedId],
   );
   const peers = selectedId ? (liveEditors[selectedId] ?? []) : [];
-  const selectedConflicted =
-    selectedId != null && conflictedIds.has(selectedId);
   const canToggle =
     selectedNote != null &&
     (selectedNote.owner === "" || selectedNote.owner === email);
@@ -832,10 +782,10 @@ export default function App() {
         : "bg-slate-300 dark:bg-slate-600";
   const liveDotTitle =
     liveStatus === "online"
-      ? "Live sync connected — changes appear as they happen"
+      ? "Live sync connected — changes merge as you type"
       : liveStatus === "connecting"
         ? "Connecting live sync…"
-        : "Live sync offline — edits still sync on save and refresh";
+        : "Offline — edits stay saved on this device and merge on reconnect";
 
   return (
     <div
@@ -1069,7 +1019,7 @@ export default function App() {
             onUpdateTask={handleUpdateTask}
             onToggleComplete={handleToggleCompleteTask}
             onDeleteTask={handleDeleteTask}
-            onOpenNote={(noteId) => void selectNote(noteId)}
+            onOpenNote={(noteId) => selectNote(noteId)}
           />
         ) : (
           <>
@@ -1160,20 +1110,13 @@ export default function App() {
                               ? "bg-slate-100/90 dark:bg-slate-900"
                               : "hover:bg-slate-50 dark:hover:bg-slate-900/50"
                           }`}
-                          onClick={() => void selectNote(note.id)}
+                          onClick={() => selectNote(note.id)}
                         >
                           <span className="flex items-center gap-1.5 text-[0.9375rem] font-semibold">
                             {note.visibility === "public" && (
                               <Globe
                                 size={13}
                                 className="flex-none text-slate-400"
-                                aria-hidden="true"
-                              />
-                            )}
-                            {conflictedIds.has(note.id) && (
-                              <AlertTriangle
-                                size={13}
-                                className="flex-none text-amber-500"
                                 aria-hidden="true"
                               />
                             )}
@@ -1306,40 +1249,25 @@ export default function App() {
                           : "Private"}
                       </button>
 
-                      {selectedConflicted && (
-                        <button
-                          type="button"
-                          className="flex h-8 flex-none items-center gap-1.5 rounded-lg bg-amber-600 px-2.5 text-xs font-medium text-white hover:bg-amber-700 active:bg-amber-700"
-                          onClick={() => void keepMine()}
-                          title="Save your version over the copy that changed elsewhere"
-                        >
-                          Keep mine
-                        </button>
-                      )}
-
                       <span
                         className={`truncate text-xs ${
-                          selectedConflicted
-                            ? "text-amber-600 dark:text-amber-400"
-                            : status === "error"
-                              ? "text-red-600 dark:text-red-400"
-                              : status === "offline"
-                                ? "text-amber-600 dark:text-amber-400"
-                                : "text-slate-500 dark:text-slate-400"
+                          status === "error"
+                            ? "text-red-600 dark:text-red-400"
+                            : status === "offline"
+                              ? "text-amber-600 dark:text-amber-400"
+                              : "text-slate-500 dark:text-slate-400"
                         }`}
                         aria-live="polite"
                       >
-                        {selectedConflicted
-                          ? "Changed elsewhere"
-                          : status === "saving"
-                            ? "Saving…"
-                            : status === "saved"
-                              ? "Saved"
-                              : status === "offline"
-                                ? "Saved on device"
-                                : status === "error"
-                                  ? "Save failed"
-                                  : ""}
+                        {status === "saving"
+                          ? "Saving…"
+                          : status === "saved"
+                            ? "Saved"
+                            : status === "offline"
+                              ? "Saved on device"
+                              : status === "error"
+                                ? "Save failed"
+                                : ""}
                       </span>
                     </div>
                   </header>
@@ -1351,19 +1279,25 @@ export default function App() {
                       </p>
                     }
                   >
-                    <MarkdownEditor
-                      noteId={selectedId}
-                      initialMarkdown={draft}
-                      revision={editorRevision}
-                      autoFocusTrigger={autoFocusTrigger}
-                      keyboardOpen={keyboardOpen}
-                      version={selectedNote?.version ?? 0}
-                      carets={selectedId ? (liveCarets[selectedId] ?? []) : []}
-                      onChange={handleChange}
-                      onCursor={(cursor) => {
-                        if (selectedId) live.setCursor(selectedId, cursor);
-                      }}
-                    />
+                    {readySession && readySession.noteId === selectedId ? (
+                      <MarkdownEditor
+                        key={`${readySession.noteId}:${readySession.ydoc.clientID}`}
+                        session={readySession}
+                        autoFocus={autoFocusNoteId === readySession.noteId}
+                        keyboardOpen={keyboardOpen}
+                        version={selectedNote?.version ?? 0}
+                        agentCarets={
+                          selectedId ? (liveCarets[selectedId] ?? []) : []
+                        }
+                        onPreviewChange={(markdown) =>
+                          handlePreviewChange(readySession.noteId, markdown)
+                        }
+                      />
+                    ) : (
+                      <p className="p-4 text-sm text-slate-500 dark:text-slate-400">
+                        Syncing note…
+                      </p>
+                    )}
                   </Suspense>
                 </>
               ) : (
@@ -1389,7 +1323,7 @@ export default function App() {
         <QuickSwitcher
           notes={notes}
           tasks={tasks}
-          onSelectNote={(id) => void selectNote(id)}
+          onSelectNote={(id) => selectNote(id)}
           onSelectTask={(task) => {
             setCreatingTaskDefaults(null);
             setEditingTask(task);

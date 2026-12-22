@@ -1,20 +1,27 @@
-// A line-based three-way merge ("diff3"), living in `shared` because the
-// server runs it on every write that lost a version race, and the client's
-// tests speak the same language. Given the text an edit grew out of (the
-// base), the incoming edit (mine), and the newer server copy (theirs), it
-// combines the two divergent edits: text only one side changed is kept from
-// that side, text both sides changed identically is kept once, and only a
-// region both sides changed differently is a real conflict.
+// A hunk-based three-way merge ("diff3") with sub-line fallback.
+//
+// Used by the server when a REST or MCP write arrives with an explicit
+// `baseContent` against a note whose version has moved on. Line-level hunks are
+// aligned independently against `base` (so even adjacent lines edited by
+// different people merge without false conflicts), and when both sides modify
+// the same line or paragraph, a character-level pass reconciles disjoint inline
+// edits before declaring a true conflict.
 
 export type MergeResult =
   | { status: "merged"; content: string }
   | { status: "conflict"; reason: "overlap" | "too_large" };
 
-// A note this large is beyond collaborative editing; the write falls back to
-// the plain version-conflict path instead of spending memory on the LCS.
+// Guard memory/CPU on pathological inputs; huge un-anchored rewrites fall back
+// to the plain conflict path instead of allocating a giant LCS table.
 const MAX_LCS_CELLS = 4_000_000;
 
-function equalLines(a: string[], b: string[]): boolean {
+interface Hunk {
+  baseStart: number;
+  baseEnd: number;
+  items: string[];
+}
+
+function equalSeq(a: string[], b: string[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
     if (a[i] !== b[i]) return false;
@@ -22,11 +29,10 @@ function equalLines(a: string[], b: string[]): boolean {
   return true;
 }
 
-// For each line of `base`, the index of the line in `other` the longest
-// common subsequence matches it to, or -1 when `other` changed it. Common
-// prefixes and suffixes are matched positionally first, which keeps the LCS
-// table proportional to the edited window instead of the whole note.
-// Returns null when the table would exceed MAX_LCS_CELLS.
+// For each element of `base`, the index in `other` the longest common
+// subsequence matches it to, or -1 when `other` changed or deleted it.
+// Common prefixes and suffixes are matched first so the LCS table stays
+// proportional to the edited window rather than the whole document.
 function matchMap(base: string[], other: string[]): Int32Array | null {
   const map = new Int32Array(base.length).fill(-1);
   let start = 0;
@@ -83,11 +89,211 @@ function matchMap(base: string[], other: string[]): Int32Array | null {
   return map;
 }
 
-// Combine mine and theirs against the base they both descende from. The base
-// lines that survived unchanged in *both* texts are anchors; between any two
-// anchors the two sides each offer a region. A region that only one side
-// actually changed is taken from that side; a region both changed the same
-// way is taken once; a region both changed differently cannot be reconciled.
+// Convert a base->other match map into minimal sorted edit hunks on `base`.
+function extractHunks(
+  base: string[],
+  other: string[],
+  map: Int32Array,
+): Hunk[] {
+  const hunks: Hunk[] = [];
+  let prevB = -1;
+  let prevO = -1;
+  for (let i = 0; i <= base.length; i += 1) {
+    const matched = i < base.length ? map[i]! : other.length;
+    if (i < base.length && matched < 0) continue;
+    const baseStart = prevB + 1;
+    const baseEnd = i;
+    const otherStart = prevO + 1;
+    const otherEnd = matched;
+    if (baseStart < baseEnd || otherStart < otherEnd) {
+      hunks.push({
+        baseStart,
+        baseEnd,
+        items: other.slice(otherStart, otherEnd),
+      });
+    }
+    prevB = i;
+    prevO = matched;
+  }
+  return hunks;
+}
+
+function hunksOverlap(a: Hunk, b: Hunk): boolean {
+  const aIns = a.baseStart === a.baseEnd;
+  const bIns = b.baseStart === b.baseEnd;
+  if (aIns && bIns) return a.baseStart === b.baseStart;
+  if (aIns) return a.baseStart > b.baseStart && a.baseStart < b.baseEnd;
+  if (bIns) return b.baseStart > a.baseStart && b.baseStart < a.baseEnd;
+  return a.baseStart < b.baseEnd && b.baseStart < a.baseEnd;
+}
+
+// Reconstruct one side's sequence over [start, end) by applying its hunks.
+function applyHunksToSlice(
+  base: string[],
+  start: number,
+  end: number,
+  hunks: Hunk[],
+): string[] {
+  const out: string[] = [];
+  let cursor = start;
+  for (const hunk of hunks) {
+    if (hunk.baseStart > cursor) {
+      out.push(...base.slice(cursor, hunk.baseStart));
+    }
+    out.push(...hunk.items);
+    cursor = hunk.baseEnd;
+  }
+  if (cursor < end) out.push(...base.slice(cursor, end));
+  return out;
+}
+
+// Generic hunk-based 3-way merge over a sequence of units (lines or chars).
+// When `onOverlap` is provided (line level), overlapping regions get a chance
+// to merge at finer granularity before being rejected as conflicts.
+function mergeSeq(
+  base: string[],
+  mine: string[],
+  theirs: string[],
+  onOverlap?: (
+    bSlice: string[],
+    mSlice: string[],
+    tSlice: string[],
+  ) =>
+    | { status: "merged"; items: string[] }
+    | { status: "conflict"; reason: "overlap" | "too_large" },
+):
+  | { status: "merged"; items: string[] }
+  | { status: "conflict"; reason: "overlap" | "too_large" } {
+  const mm = matchMap(base, mine);
+  const mt = matchMap(base, theirs);
+  if (!mm || !mt) return { status: "conflict", reason: "too_large" };
+
+  const mHunks = extractHunks(base, mine, mm);
+  const tHunks = extractHunks(base, theirs, mt);
+
+  const out: string[] = [];
+  let cursor = 0;
+  let mi = 0;
+  let ti = 0;
+
+  while (mi < mHunks.length || ti < tHunks.length) {
+    const mh = mHunks[mi];
+    const th = tHunks[ti];
+
+    if (!th || (mh && !hunksOverlap(mh, th) && mh.baseEnd <= th.baseStart)) {
+      const chosen = mh!;
+      if (chosen.baseStart > cursor) {
+        out.push(...base.slice(cursor, chosen.baseStart));
+      }
+      out.push(...chosen.items);
+      cursor = chosen.baseEnd;
+      mi += 1;
+      continue;
+    }
+
+    if (!mh || (!hunksOverlap(mh, th) && th.baseEnd <= mh.baseStart)) {
+      const chosen = th;
+      if (chosen.baseStart > cursor) {
+        out.push(...base.slice(cursor, chosen.baseStart));
+      }
+      out.push(...chosen.items);
+      cursor = chosen.baseEnd;
+      ti += 1;
+      continue;
+    }
+
+    // Collect the maximal overlapping cluster from both sides.
+    let clusterStart = Math.min(mh.baseStart, th.baseStart);
+    let clusterEnd = Math.max(mh.baseEnd, th.baseEnd);
+    const mCluster: Hunk[] = [mh];
+    const tCluster: Hunk[] = [th];
+    mi += 1;
+    ti += 1;
+
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      const nextM = mHunks[mi];
+      if (
+        nextM &&
+        (nextM.baseStart < clusterEnd ||
+          (nextM.baseStart === nextM.baseEnd &&
+            nextM.baseStart === clusterEnd &&
+            tCluster.some(
+              (h) => h.baseStart === h.baseEnd && h.baseStart === clusterEnd,
+            )))
+      ) {
+        mCluster.push(nextM);
+        clusterStart = Math.min(clusterStart, nextM.baseStart);
+        clusterEnd = Math.max(clusterEnd, nextM.baseEnd);
+        mi += 1;
+        expanded = true;
+      }
+      const nextT = tHunks[ti];
+      if (
+        nextT &&
+        (nextT.baseStart < clusterEnd ||
+          (nextT.baseStart === nextT.baseEnd &&
+            nextT.baseStart === clusterEnd &&
+            mCluster.some(
+              (h) => h.baseStart === h.baseEnd && h.baseStart === clusterEnd,
+            )))
+      ) {
+        tCluster.push(nextT);
+        clusterStart = Math.min(clusterStart, nextT.baseStart);
+        clusterEnd = Math.max(clusterEnd, nextT.baseEnd);
+        ti += 1;
+        expanded = true;
+      }
+    }
+
+    if (clusterStart > cursor) {
+      out.push(...base.slice(cursor, clusterStart));
+    }
+
+    const bSlice = base.slice(clusterStart, clusterEnd);
+    const mSlice = applyHunksToSlice(base, clusterStart, clusterEnd, mCluster);
+    const tSlice = applyHunksToSlice(base, clusterStart, clusterEnd, tCluster);
+
+    if (equalSeq(mSlice, tSlice)) {
+      out.push(...mSlice);
+    } else if (onOverlap) {
+      const sub = onOverlap(bSlice, mSlice, tSlice);
+      if (sub.status === "conflict") return sub;
+      out.push(...sub.items);
+    } else {
+      return { status: "conflict", reason: "overlap" };
+    }
+    cursor = clusterEnd;
+  }
+
+  if (cursor < base.length) {
+    out.push(...base.slice(cursor));
+  }
+  return { status: "merged", items: out };
+}
+
+function mergeChars(base: string, mine: string, theirs: string): MergeResult {
+  if (base === theirs) return { status: "merged", content: mine };
+  if (base === mine) return { status: "merged", content: theirs };
+  if (mine === theirs) return { status: "merged", content: mine };
+  if (base.length === 0) {
+    // Both sides inserted different text into an empty region at the same spot.
+    return { status: "conflict", reason: "overlap" };
+  }
+  const result = mergeSeq(
+    Array.from(base),
+    Array.from(mine),
+    Array.from(theirs),
+  );
+  if (result.status === "conflict") return result;
+  return { status: "merged", content: result.items.join("") };
+}
+
+// Combine mine and theirs against the base they both descend from.
+// Non-overlapping line hunks (including adjacent lines) merge directly; when
+// both sides edit the same line or paragraph, a character-level pass merges
+// disjoint inline changes and only truly overlapping edits report a conflict.
 export function merge3(
   base: string,
   mine: string,
@@ -97,41 +303,24 @@ export function merge3(
   if (base === mine) return { status: "merged", content: theirs };
   if (mine === theirs) return { status: "merged", content: mine };
 
-  const b = base.split("\n");
-  const m = mine.split("\n");
-  const t = theirs.split("\n");
-  const mm = matchMap(b, m);
-  const mt = matchMap(b, t);
-  if (!mm || !mt) return { status: "conflict", reason: "too_large" };
-
-  const out: string[] = [];
-  let prevB = -1;
-  let prevM = -1;
-  let prevT = -1;
-  for (let i = 0; i <= b.length; i += 1) {
-    const anchored = i < b.length && mm[i] >= 0 && mt[i] >= 0;
-    if (!anchored && i < b.length) continue;
-    const curM = i === b.length ? m.length : mm[i];
-    const curT = i === b.length ? t.length : mt[i];
-
-    const bRegion = b.slice(prevB + 1, i);
-    const mRegion = m.slice(prevM + 1, curM);
-    const tRegion = t.slice(prevT + 1, curT);
-    if (equalLines(mRegion, bRegion)) {
-      out.push(...tRegion);
-    } else if (equalLines(tRegion, bRegion)) {
-      out.push(...mRegion);
-    } else if (equalLines(mRegion, tRegion)) {
-      out.push(...mRegion);
-    } else {
-      return { status: "conflict", reason: "overlap" };
-    }
-
-    if (i === b.length) break;
-    out.push(b[i]);
-    prevB = i;
-    prevM = curM;
-    prevT = curT;
-  }
-  return { status: "merged", content: out.join("\n") };
+  const result = mergeSeq(
+    base.split("\n"),
+    mine.split("\n"),
+    theirs.split("\n"),
+    (bSlice, mSlice, tSlice) => {
+      if (bSlice.length === 0) {
+        // Two different insertions at the exact same line boundary.
+        return { status: "conflict", reason: "overlap" };
+      }
+      const sub = mergeChars(
+        bSlice.join("\n"),
+        mSlice.join("\n"),
+        tSlice.join("\n"),
+      );
+      if (sub.status === "conflict") return sub;
+      return { status: "merged", items: sub.content.split("\n") };
+    },
+  );
+  if (result.status === "conflict") return result;
+  return { status: "merged", content: result.items.join("\n") };
 }

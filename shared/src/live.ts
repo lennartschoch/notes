@@ -2,11 +2,24 @@ import type { Task } from "./tasks.js";
 
 // The live-editing protocol spoken on the /ws WebSocket between the server
 // and the web client. Kept in `shared` so both ends agree on the shape of
-// every frame: the client subscribes to notes it has open and reports its
-// presence; the server pushes note snapshots the moment they change and the
-// list of who else is in each note.
+// every frame:
+// - JSON text frames carry room subscriptions, presence rosters, note/task
+//   metadata pushes, and server-side agent carets.
+// - Binary frames carry Yjs CRDT synchronization (`y-protocols/sync`),
+//   Yjs Awareness (relative carets & selections), and persistence acks.
 
 export type PresenceState = "viewing" | "editing";
+
+// Outer message types for binary WebSocket frames:
+//   [YJS_MSG_SYNC,      noteId (varString), syncPayload (varUint8Array), clientSeq (varUint)]
+//   [YJS_MSG_AWARENESS, noteId (varString), awarenessPayload (varUint8Array)]
+//   [YJS_MSG_ACK,       noteId (varString), clientSeq (varUint), serverVersion (varUint)]
+export const YJS_MSG_SYNC = 0;
+export const YJS_MSG_AWARENESS = 1;
+export const YJS_MSG_ACK = 2;
+
+// Name of the Y.XmlFragment bound by both Tiptap Collaboration and the server bridge.
+export const YJS_FRAGMENT_NAME = "default";
 
 // A note as the live channel carries it — the same fields the REST API
 // returns, restated here so `shared` stays free of either app's Note type.
@@ -40,7 +53,8 @@ export function presenceKey(email: string, agent?: boolean): string {
 }
 
 // How much text travels with a caret so a receiver can find it again when
-// the two copies of the note have drifted apart.
+// the two copies of the note have drifted apart (used by MCP agents, which
+// count markdown characters rather than ProseMirror/Yjs positions).
 export const CARET_ANCHOR_CHARS = 24;
 
 // The last line of a piece of text, at most CARET_ANCHOR_CHARS of it — an
@@ -64,15 +78,8 @@ export function anchorFromText(text: string, caret: number): string {
   return lineTail(text.slice(0, at - current.length).replace(/\s+$/, ""));
 }
 
-// Where one editor's caret sits. `position` counts characters in the
-// sender's copy of the note as `version`; receivers whose copy differs
-// relocate the caret by looking for `anchor` (the text just before it).
-// A null position is a deliberate clearing of that peer's caret.
-//
-// Positions are only comparable between peers that measure the same way, and an
-// agent cannot: it counts characters of markdown, a tab counts editor positions.
-// So `agent` carets always relocate by their anchor instead of trusting a number
-// from another coordinate system (see resolveCaretPosition).
+// Where one editor's caret sits. Used for MCP agent carets (and legacy/raw
+// WebSocket caret clients); browser tabs use Yjs Awareness relative positions.
 export interface LiveCursor {
   email: string;
   // Set when an agent is driving this caret (see LiveEditor.agent).
@@ -83,7 +90,7 @@ export interface LiveCursor {
 }
 
 export type LiveClientMessage =
-  | { type: "subscribe"; noteId: string }
+  | { type: "subscribe"; noteId: string; yjs?: boolean }
   | { type: "unsubscribe"; noteId: string }
   | { type: "presence"; noteId: string; state: PresenceState }
   // Where my caret just moved in this note (or that it is gone).
@@ -103,7 +110,7 @@ export type LiveServerMessage =
   | { type: "gone"; noteId: string }
   // Who currently has this note open.
   | { type: "presence"; noteId: string; editors: LiveEditor[] }
-  // A peer's caret moved in this note.
+  // A peer's caret moved in this note (agents & raw JSON clients).
   | { type: "cursor"; noteId: string; cursor: LiveCursor }
   // A task was created or updated (sent to connections allowed to view it).
   | { type: "task"; task: Task }

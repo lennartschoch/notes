@@ -1,41 +1,26 @@
+import { Collaboration } from "@tiptap/extension-collaboration";
 import { Placeholder } from "@tiptap/extensions";
 import { TaskItem, TaskList } from "@tiptap/extension-list";
 import { Markdown } from "@tiptap/markdown";
 import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import { StarterKit } from "@tiptap/starter-kit";
-import { Check, ExternalLink, Link2Off, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { presenceKey, type LiveCursor } from "shared";
 import {
-  caretAnchor,
+  absolutePositionToRelativePosition,
+  relativePositionToAbsolutePosition,
+  ySyncPluginKey,
+} from "@tiptap/y-tiptap";
+import { Check, ExternalLink, Link2Off, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as Y from "yjs";
+import { YJS_FRAGMENT_NAME, presenceKey, type LiveCursor } from "shared";
+import {
   caretColor,
   caretLabel,
-  positionOfText,
   resolveCaretPosition,
   type PeerCaret,
 } from "../carets";
+import type { YjsNoteSession } from "../yjsNote";
 import { EditorToolbar } from "./EditorToolbar";
-
-const extensions = [
-  StarterKit.configure({ link: { openOnClick: false } }),
-  Markdown,
-  TaskList,
-  TaskItem.configure({ nested: true }),
-  Placeholder.configure({ placeholder: "Start typing…" }),
-];
-
-// Swap the whole document for rewritten markdown, keeping the caret where
-// it belongs: the content rewrite throws the selection away, so it is put
-// back after the same text it was sitting behind.
-function swapMarkdownKeepingCaret(editor: Editor, markdown: string) {
-  const anchor = caretAnchor(editor.state.doc, editor.state.selection.from);
-  editor.commands.setContent(markdown, {
-    contentType: "markdown",
-    emitUpdate: false,
-  });
-  const position = positionOfText(editor.state.doc, anchor);
-  if (position !== null) editor.commands.setTextSelection(position);
-}
 
 // Keep the active selection comfortably visible inside the scroll container —
 // especially when a mobile virtual keyboard shrinks the viewport after a tap.
@@ -75,37 +60,51 @@ function shortCaretBadge(email: string, agent?: boolean): string {
   return local.slice(0, 2).toUpperCase();
 }
 
+interface SelectionRect {
+  key: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  color: string;
+}
+
+interface AwarenessState {
+  user?: { email?: string; agent?: boolean };
+  cursor?: {
+    anchor?: Record<string, unknown> | null;
+    head?: Record<string, unknown> | null;
+  } | null;
+}
+
+interface SyncPluginState {
+  binding?: {
+    mapping: Map<unknown, unknown>;
+  };
+}
+
 interface MarkdownEditorProps {
-  noteId: string;
-  initialMarkdown: string;
-  revision: number;
-  /** Increment to auto-focus the editor (e.g. right after creating a new note). */
-  autoFocusTrigger?: number;
+  session: YjsNoteSession;
+  /** Focus the editor at the end once mounted (e.g. newly created note). */
+  autoFocus?: boolean;
   /** True when the on-screen mobile keyboard is occupying part of the viewport. */
   keyboardOpen?: boolean;
   version: number;
-  carets: LiveCursor[];
-  onChange: (markdown: string) => void;
-  onCursor: (
-    cursor: { position: number; anchor: string; version: number } | null,
-  ) => void;
+  /** Server-relayed carets for MCP agents (and raw JSON socket clients). */
+  agentCarets: LiveCursor[];
+  /** Called on document changes so sidebar title and preview update live. */
+  onPreviewChange?: (markdown: string) => void;
 }
 
 function MarkdownEditor({
-  noteId,
-  initialMarkdown,
-  revision,
-  autoFocusTrigger = 0,
+  session,
+  autoFocus = false,
   keyboardOpen = false,
   version,
-  carets,
-  onChange,
-  onCursor,
+  agentCarets,
+  onPreviewChange,
 }: MarkdownEditorProps) {
-  const onChangeRef = useRef(onChange);
-  const initialMarkdownRef = useRef(initialMarkdown);
-  const onCursorRef = useRef(onCursor);
-  const versionRef = useRef(version);
+  const onPreviewChangeRef = useRef(onPreviewChange);
 
   const scrollerRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -117,21 +116,33 @@ function MarkdownEditor({
   } | null>(null);
 
   useEffect(() => {
-    onChangeRef.current = onChange;
-    initialMarkdownRef.current = initialMarkdown;
-    onCursorRef.current = onCursor;
-    versionRef.current = version;
+    onPreviewChangeRef.current = onPreviewChange;
   });
 
-  const cursorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastCursorSent = useRef("");
+  const extensions = useMemo(
+    () => [
+      StarterKit.configure({
+        undoRedo: false,
+        trailingNode: false,
+        link: { openOnClick: false },
+      }),
+      Collaboration.configure({
+        document: session.ydoc,
+        field: YJS_FRAGMENT_NAME,
+      }),
+      Markdown,
+      TaskList,
+      TaskItem.configure({ nested: true }),
+      Placeholder.configure({ placeholder: "Start typing…" }),
+    ],
+    [session.ydoc],
+  );
 
   const editor = useEditor({
     extensions,
-    content: initialMarkdown,
-    contentType: "markdown",
     onUpdate: ({ editor: current }) => {
-      onChangeRef.current(current.getMarkdown());
+      const md = current.getMarkdown();
+      queueMicrotask(() => onPreviewChangeRef.current?.(md));
     },
     onFocus: () => setFocused(true),
     onBlur: () => setFocused(false),
@@ -163,6 +174,21 @@ function MarkdownEditor({
     },
   });
 
+  // Auto-focus newly created notes once mounted.
+  const didAutoFocus = useRef(false);
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || !autoFocus || didAutoFocus.current) {
+      return;
+    }
+    didAutoFocus.current = true;
+    editor.commands.focus("end");
+  }, [editor, autoFocus]);
+
+  // Reset scroll to top on mount for a fresh note.
+  useEffect(() => {
+    if (scrollerRef.current) scrollerRef.current.scrollTop = 0;
+  }, []);
+
   // Track whether the caret currently sits inside a link so the inline bar
   // appears on click/selection and dismisses as soon as the caret leaves it.
   useEffect(() => {
@@ -183,10 +209,7 @@ function MarkdownEditor({
     };
   }, [editor]);
 
-  // Keyboard-avoiding caret keeper: whenever the scroll container shrinks
-  // (virtual keyboard opening under either `resizes-content` or iOS
-  // `visualViewport` shrink) or the selection changes while compact, smoothly
-  // scroll the active line back into the comfortable visible band.
+  // Keyboard-avoiding caret keeper for mobile virtual keyboards.
   useEffect(() => {
     if (!editor) return;
     const scroller = scrollerRef.current;
@@ -203,7 +226,6 @@ function MarkdownEditor({
         scrollSelectionIntoView(editor, scroller, smooth ? "smooth" : "auto");
       });
       if (settleTimer !== null) clearTimeout(settleTimer);
-      // Mobile keyboards animate over ~150-250ms; re-verify once settled.
       settleTimer = setTimeout(() => {
         settleTimer = null;
         scrollSelectionIntoView(editor, scroller, "auto");
@@ -245,69 +267,64 @@ function MarkdownEditor({
     };
   }, [editor, keyboardOpen]);
 
-  // Every edit and caret move is a transaction, so the editor's own events
-  // drive reporting — including the first report when a note is opened.
+  // Publish local caret & selection via Yjs Awareness relative positions so
+  // peers see exact positions even during simultaneous edits.
   useEffect(() => {
     if (!editor) return;
-    const broadcast = () => {
-      const position = editor.state.selection.from;
-      const anchor = caretAnchor(editor.state.doc, position);
-      const key = `${position}\u0000${versionRef.current}`;
-      if (key === lastCursorSent.current) return;
-      lastCursorSent.current = key;
-      onCursorRef.current({ position, anchor, version: versionRef.current });
-    };
-    const schedule = () => {
-      if (cursorTimer.current) return;
-      cursorTimer.current = setTimeout(() => {
-        cursorTimer.current = null;
-        broadcast();
-      }, 100);
-    };
-    editor.on("transaction", schedule);
-    schedule();
-    return () => {
-      editor.off("transaction", schedule);
-      if (cursorTimer.current) {
-        clearTimeout(cursorTimer.current);
-        cursorTimer.current = null;
+    let lastKey = "";
+    const fragment = session.ydoc.getXmlFragment(YJS_FRAGMENT_NAME);
+
+    const publishSelection = (force = false) => {
+      const syncState = ySyncPluginKey.getState(editor.state) as
+        | SyncPluginState
+        | undefined;
+      const mapping = syncState?.binding?.mapping;
+      if (!mapping) return;
+      const { anchor, head } = editor.state.selection;
+      const key = `${anchor}:${head}:${fragment.length}`;
+      if (!force && key === lastKey) return;
+      lastKey = key;
+      try {
+        const relAnchor =
+          absolutePositionToRelativePosition(
+            anchor,
+            fragment,
+            mapping as never,
+          ) ?? Y.createRelativePositionFromTypeIndex(fragment, 0);
+        const relHead =
+          absolutePositionToRelativePosition(
+            head,
+            fragment,
+            mapping as never,
+          ) ?? Y.createRelativePositionFromTypeIndex(fragment, 0);
+        session.awareness.setLocalStateField("cursor", {
+          anchor: relAnchor,
+          head: relHead,
+        });
+      } catch {
+        // Ignore transient mapping gaps during rapid structural transitions.
       }
     };
-  }, [editor, noteId]);
 
-  const lastNoteId = useRef(noteId);
-  useEffect(() => {
-    if (!editor || lastNoteId.current === noteId) return;
-    lastNoteId.current = noteId;
-    setLinkBar(null);
-    editor.commands.setContent(initialMarkdownRef.current, {
-      contentType: "markdown",
-      emitUpdate: false,
+    const onTxn = () => publishSelection(false);
+    editor.on("selectionUpdate", onTxn);
+    editor.on("transaction", onTxn);
+
+    // Publish initial cursor immediately and again after the first frame so
+    // late-bound Yjs plugins always announce where this tab sits on open.
+    publishSelection(true);
+    session.broadcastLocalAwareness();
+    const raf = requestAnimationFrame(() => {
+      publishSelection(true);
+      session.broadcastLocalAwareness();
     });
-    if (scrollerRef.current) scrollerRef.current.scrollTop = 0;
-  }, [editor, noteId]);
 
-  // Auto-focus newly created notes after setContent has run.
-  const lastAutoFocus = useRef(autoFocusTrigger);
-  useEffect(() => {
-    if (
-      !editor ||
-      autoFocusTrigger === 0 ||
-      lastAutoFocus.current === autoFocusTrigger
-    ) {
-      return;
-    }
-    lastAutoFocus.current = autoFocusTrigger;
-    editor.commands.focus("end");
-  }, [editor, autoFocusTrigger]);
-
-  const lastRevision = useRef(revision);
-  useEffect(() => {
-    if (!editor || lastRevision.current === revision) return;
-    lastRevision.current = revision;
-    if (editor.getMarkdown() === initialMarkdownRef.current) return;
-    swapMarkdownKeepingCaret(editor, initialMarkdownRef.current);
-  }, [editor, revision]);
+    return () => {
+      cancelAnimationFrame(raf);
+      editor.off("selectionUpdate", onTxn);
+      editor.off("transaction", onTxn);
+    };
+  }, [editor, session]);
 
   const openLinkEditor = useCallback(() => {
     if (!editor) return;
@@ -335,28 +352,126 @@ function MarkdownEditor({
     [editor],
   );
 
-  // ---- Remote carets: resolve, measure, draw -------------------------
+  // ---- Remote carets & selections: Awareness (browsers) + MCP agents ---
   const [peerCarets, setPeerCarets] = useState<PeerCaret[]>([]);
-  const caretsRef = useRef(carets);
-  useEffect(() => {
-    caretsRef.current = carets;
-  });
+  const [peerSelections, setPeerSelections] = useState<SelectionRect[]>([]);
 
   const redraw = useCallback(() => {
     const view = editor?.view;
     const wrap = wrapRef.current;
     if (!view || !wrap) {
       setPeerCarets([]);
+      setPeerSelections([]);
       return;
     }
     const wrapRect = wrap.getBoundingClientRect();
-    const next: PeerCaret[] = [];
-    for (const caret of caretsRef.current) {
-      const pos = resolveCaretPosition(
-        caret,
-        view.state.doc,
-        versionRef.current,
-      );
+    const nextCarets: PeerCaret[] = [];
+    const nextSelections: SelectionRect[] = [];
+    const docSize = view.state.doc.content.size;
+
+    const syncState = ySyncPluginKey.getState(view.state) as
+      | SyncPluginState
+      | undefined;
+    const mapping = syncState?.binding?.mapping;
+    const fragment = session.ydoc.getXmlFragment(YJS_FRAGMENT_NAME);
+
+    if (mapping) {
+      for (const [clientId, rawState] of session.awareness.getStates()) {
+        if (clientId === session.ydoc.clientID) continue;
+        const state = rawState as AwarenessState | undefined;
+        const peerEmail = state?.user?.email;
+        if (!peerEmail) continue;
+        const isAgent = state.user?.agent === true;
+
+        let headPos: number | null = null;
+        let anchorPos: number | null = null;
+
+        if (state.cursor?.head) {
+          try {
+            const rel = Y.createRelativePositionFromJSON(state.cursor.head);
+            headPos = relativePositionToAbsolutePosition(
+              session.ydoc,
+              fragment,
+              rel,
+              mapping as never,
+            );
+          } catch {
+            headPos = null;
+          }
+        }
+        if (headPos === null && state.cursor) {
+          headPos = Math.min(1, docSize);
+        }
+        if (headPos === null) continue;
+        const clampedHead = Math.max(0, Math.min(headPos, docSize));
+
+        if (state.cursor?.anchor) {
+          try {
+            const rel = Y.createRelativePositionFromJSON(state.cursor.anchor);
+            anchorPos = relativePositionToAbsolutePosition(
+              session.ydoc,
+              fragment,
+              rel,
+              mapping as never,
+            );
+          } catch {
+            anchorPos = null;
+          }
+        }
+
+        let coords: ReturnType<Editor["view"]["coordsAtPos"]>;
+        try {
+          coords = view.coordsAtPos(clampedHead);
+        } catch {
+          continue;
+        }
+        const identityKey = presenceKey(peerEmail, isAgent);
+        const color = caretColor(identityKey);
+        nextCarets.push({
+          key: `yjs:${clientId}`,
+          label: caretLabel(peerEmail, isAgent),
+          agent: isAgent,
+          left: coords.left - wrapRect.left,
+          top: coords.top - wrapRect.top,
+          height: Math.max(coords.bottom - coords.top, 16),
+          color,
+        });
+
+        if (anchorPos !== null) {
+          const clampedAnchor = Math.max(0, Math.min(anchorPos, docSize));
+          if (clampedAnchor !== clampedHead) {
+            const from = Math.min(clampedAnchor, clampedHead);
+            const to = Math.max(clampedAnchor, clampedHead);
+            try {
+              const startDom = view.domAtPos(from);
+              const endDom = view.domAtPos(to);
+              const range = document.createRange();
+              range.setStart(startDom.node, startDom.offset);
+              range.setEnd(endDom.node, endDom.offset);
+              const rects = Array.from(range.getClientRects());
+              for (let idx = 0; idx < rects.length; idx += 1) {
+                const rect = rects[idx]!;
+                if (rect.width <= 0 || rect.height <= 0) continue;
+                nextSelections.push({
+                  key: `sel:${clientId}:${idx}`,
+                  left: rect.left - wrapRect.left,
+                  top: rect.top - wrapRect.top,
+                  width: rect.width,
+                  height: rect.height,
+                  color,
+                });
+              }
+            } catch {
+              // Skip selection rects if DOM boundaries aren't range-addressable.
+            }
+          }
+        }
+      }
+    }
+
+    // MCP agents (and raw JSON cursor clients) use anchor-based positions.
+    for (const caret of agentCarets) {
+      const pos = resolveCaretPosition(caret, view.state.doc, version);
       if (pos === null) continue;
       let coords: ReturnType<Editor["view"]["coordsAtPos"]>;
       try {
@@ -365,8 +480,8 @@ function MarkdownEditor({
         continue;
       }
       const key = presenceKey(caret.email, caret.agent);
-      next.push({
-        key,
+      nextCarets.push({
+        key: `cursor:${key}`,
         label: caretLabel(caret.email, caret.agent),
         agent: caret.agent === true,
         left: coords.left - wrapRect.left,
@@ -375,38 +490,41 @@ function MarkdownEditor({
         color: caretColor(key),
       });
     }
-    setPeerCarets(next);
-  }, [editor]);
+
+    setPeerCarets(nextCarets);
+    setPeerSelections(nextSelections);
+  }, [editor, session, agentCarets, version]);
 
   useEffect(() => {
-    redraw();
-  }, [redraw, carets, revision, noteId]);
+    const frame = requestAnimationFrame(() => redraw());
+    return () => cancelAnimationFrame(frame);
+  }, [redraw]);
 
   useEffect(() => {
     if (!editor) return;
     let frame: number | null = null;
-    const onTransaction = () => {
+    const scheduleRedraw = () => {
       if (frame !== null) return;
       frame = requestAnimationFrame(() => {
         frame = null;
         redraw();
       });
     };
-    editor.on("transaction", onTransaction);
-    window.addEventListener("resize", onTransaction);
-    window.visualViewport?.addEventListener("resize", onTransaction);
+    editor.on("transaction", scheduleRedraw);
+    session.awareness.on("change", scheduleRedraw);
+    window.addEventListener("resize", scheduleRedraw);
+    window.visualViewport?.addEventListener("resize", scheduleRedraw);
     return () => {
-      editor.off("transaction", onTransaction);
-      window.removeEventListener("resize", onTransaction);
-      window.visualViewport?.removeEventListener("resize", onTransaction);
+      editor.off("transaction", scheduleRedraw);
+      session.awareness.off("change", scheduleRedraw);
+      window.removeEventListener("resize", scheduleRedraw);
+      window.visualViewport?.removeEventListener("resize", scheduleRedraw);
       if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [editor, redraw]);
+  }, [editor, session, redraw]);
 
   if (!editor) return null;
 
-  // On mobile viewports when editing with the keyboard open, dock the toolbar
-  // right above the keyboard (Apple Notes / Obsidian style) for thumb reach.
   const dockMobileToolbar = keyboardOpen && focused;
 
   return (
@@ -516,6 +634,18 @@ function MarkdownEditor({
             className="pointer-events-none absolute inset-0"
             aria-hidden="true"
           >
+            {peerSelections.map((sel) => (
+              <span
+                key={sel.key}
+                className="remote-selection"
+                style={{
+                  transform: `translate(${sel.left}px, ${sel.top}px)`,
+                  width: `${sel.width}px`,
+                  height: `${sel.height}px`,
+                  backgroundColor: sel.color,
+                }}
+              />
+            ))}
             {peerCarets.map((caret) => (
               <span
                 key={caret.key}

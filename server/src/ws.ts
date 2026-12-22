@@ -1,8 +1,15 @@
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import type { Duplex } from "node:stream";
+import * as decoding from "lib0/decoding";
+import * as encoding from "lib0/encoding";
 import { WebSocket, WebSocketServer } from "ws";
+import * as awarenessProtocol from "y-protocols/awareness";
+import * as syncProtocol from "y-protocols/sync";
 import {
   CARET_ANCHOR_CHARS,
+  YJS_MSG_ACK,
+  YJS_MSG_AWARENESS,
+  YJS_MSG_SYNC,
   presenceKey,
   type LiveClientMessage,
   type LiveCursor,
@@ -12,70 +19,90 @@ import {
   type PresenceState,
 } from "shared";
 import { identityFromHandshake } from "./auth.js";
-import { canView, peekNote } from "./store.js";
+import {
+  acquireLiveDoc,
+  applyClientYjsUpdate,
+  canView,
+  peekNote,
+  releaseLiveDoc,
+} from "./store.js";
 import { canViewTask, peekTask } from "./taskStore.js";
-import type { Actor } from "./types.js";
+import type { Actor, Note } from "./types.js";
 
-// The live channel: one WebSocket per open tab. A connection subscribes to
-// the notes it has open; every note write (REST, MCP, or another tab) pushes
-// the fresh snapshot to the subscribers that may see it, so clients converge
-// in milliseconds instead of waiting for their next poll. Connections also
-// report a presence state per subscribed note ("viewing" or "editing"), and
-// the hub mirrors the room's roster back to everyone in it.
+// The live channel: one WebSocket per open tab.
 //
-// All of it is best-effort: a closed or slow socket never blocks a write.
+// Two frame types share `/ws`:
+// 1. JSON text frames carry room subscriptions, presence rosters, note/task
+//    metadata pushes, and server-side MCP agent carets.
+// 2. Binary frames carry Yjs CRDT synchronization (`y-protocols/sync`),
+//    Yjs Awareness (relative carets & selections), and persistence acks.
+//
+// Every binary write re-verifies `canView` / `canEditContent` on the server so
+// visibility revocations (`public` -> `private`) take effect immediately and
+// reject late or offline updates from non-owners.
+
+const MAX_BINARY_FRAME_BYTES = 4 * 1024 * 1024;
+const META_BROADCAST_THROTTLE_MS = 350;
+
+export interface LiveHubCallbacks {
+  onYjsNoteSaved?: (note: Note, actor: Actor) => void;
+}
 
 interface Client {
   socket: WebSocket;
   email: string;
   notes: Set<string>;
-  // Each note where this client has published a caret, kept so late joiners
-  // see it too, and so leaving can clear it.
+  // Notes for which this tab opted into binary Yjs sync + awareness frames.
+  yjsNotes: Set<string>;
+  // Yjs awareness clientIDs published by this socket per note, so disconnect,
+  // unsubscribe, or visibility revocation clears them immediately.
+  awarenessIds: Map<string, Set<number>>;
+  // Legacy/raw JSON carets (kept for raw socket clients).
   carets: Map<string, Omit<LiveCursor, "email">>;
   alive: boolean;
 }
 
-// A presence entry for an agent acting over HTTP (MCP), which has no socket of
-// its own. When such an agent reads or edits a note we surface it to the people
-// in the room as "<account>'s agent", distinct from the account's own tabs: a
-// caret where the agent says it is, and a chip saying whether it is looking or
-// typing. Agents announce where they are and leave when they are done; the
-// timeouts below are the safety net for one that vanishes mid-sentence.
 interface AgentPresence {
   actor: Actor;
-  // Which MCP session owns this presence, so closing that connection takes its
-  // caret out of every room with it instead of waiting for the timeout.
   sessionId: string;
   caret: Omit<LiveCursor, "email" | "agent">;
   state: PresenceState;
-  // What this presence settles back to when the typing burst ends: "viewing"
-  // for an agent sitting in the note, null for one that only made an edit.
   settlesTo: PresenceState | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
+let callbacks: LiveHubCallbacks = {};
+
 const clients = new Set<Client>();
 const rooms = new Map<string, Set<Client>>();
 const presence = new Map<string, Map<Client, PresenceState>>();
-// noteId -> presenceKey(email, true) -> ephemeral agent presence. One caret per
-// agent identity per note: two sessions of the same account's agent share the
-// peer the room sees, the way two tabs of one person share a chip.
+const roomAwareness = new Map<string, awarenessProtocol.Awareness>();
+// noteId -> awareness clientID -> owning Client (prevents spoofing another
+// socket's awareness state).
+const awarenessOwners = new Map<string, Map<number, Client>>();
 const agentPresence = new Map<string, Map<string, AgentPresence>>();
+const metaThrottleTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-// How long each kind of agent presence survives without another call from it. A
-// typing burst that stopped is over; a reader may only be thinking. Together they
-// are how an agent leaves a note: nobody has to tell it to go.
 const AGENT_IDLE_MS: Record<PresenceState, number> = {
   editing: 12_000,
   viewing: 180_000,
 };
 
-function send(client: Client, message: LiveServerMessage): void {
+function sendJson(client: Client, message: LiveServerMessage): void {
   if (client.socket.readyState !== WebSocket.OPEN) return;
   try {
     client.socket.send(JSON.stringify(message));
   } catch {
     // A socket that dies mid-send is reaped by its close event.
+  }
+}
+
+function sendBinary(client: Client, payload: Uint8Array): void {
+  if (client.socket.readyState !== WebSocket.OPEN) return;
+  try {
+    client.socket.send(payload, { binary: true });
+  } catch {
+    // Reaped on close.
   }
 }
 
@@ -91,12 +118,56 @@ function snapshot(note: LiveNoteSnapshot): LiveNoteSnapshot {
   };
 }
 
+function encodeSyncFrame(
+  noteId: string,
+  syncPayload: Uint8Array,
+  clientSeq = 0,
+): Uint8Array {
+  const enc = encoding.createEncoder();
+  encoding.writeVarUint(enc, YJS_MSG_SYNC);
+  encoding.writeVarString(enc, noteId);
+  encoding.writeVarUint8Array(enc, syncPayload);
+  encoding.writeVarUint(enc, clientSeq);
+  return encoding.toUint8Array(enc);
+}
+
+function encodeAwarenessFrame(
+  noteId: string,
+  awarenessPayload: Uint8Array,
+): Uint8Array {
+  const enc = encoding.createEncoder();
+  encoding.writeVarUint(enc, YJS_MSG_AWARENESS);
+  encoding.writeVarString(enc, noteId);
+  encoding.writeVarUint8Array(enc, awarenessPayload);
+  return encoding.toUint8Array(enc);
+}
+
+function encodeAckFrame(
+  noteId: string,
+  clientSeq: number,
+  serverVersion: number,
+): Uint8Array {
+  const enc = encoding.createEncoder();
+  encoding.writeVarUint(enc, YJS_MSG_ACK);
+  encoding.writeVarString(enc, noteId);
+  encoding.writeVarUint(enc, clientSeq);
+  encoding.writeVarUint(enc, serverVersion);
+  return encoding.toUint8Array(enc);
+}
+
 function presenceRoster(noteId: string): LiveEditor[] {
   const roster: LiveEditor[] = [];
   const inRoom = presence.get(noteId);
   if (inRoom) {
+    // Collapse multiple tabs of the same person into one chip, preferring
+    // "editing" if any tab is actively typing.
+    const byEmail = new Map<string, PresenceState>();
     for (const [client, state] of inRoom) {
-      roster.push({ email: client.email, state });
+      const prev = byEmail.get(client.email);
+      if (!prev || state === "editing") byEmail.set(client.email, state);
+    }
+    for (const [email, state] of byEmail) {
+      roster.push({ email, state });
     }
   }
   for (const agent of agentPresence.get(noteId)?.values() ?? []) {
@@ -108,7 +179,7 @@ function presenceRoster(noteId: string): LiveEditor[] {
 function broadcastPresence(noteId: string): void {
   const roster = presenceRoster(noteId);
   for (const client of rooms.get(noteId) ?? []) {
-    send(client, { type: "presence", noteId, editors: roster });
+    sendJson(client, { type: "presence", noteId, editors: roster });
   }
 }
 
@@ -124,13 +195,70 @@ function setPresence(client: Client, noteId: string, state: PresenceState) {
   broadcastPresence(noteId);
 }
 
+function broadcastYjsBinary(
+  noteId: string,
+  frame: Uint8Array,
+  exclude: Client | null,
+): void {
+  const note = peekNote(noteId);
+  for (const peer of rooms.get(noteId) ?? []) {
+    if (peer === exclude || !peer.yjsNotes.has(noteId)) continue;
+    if (!note || !canView(note, peer.email)) continue;
+    sendBinary(peer, frame);
+  }
+}
+
+function clearClientAwareness(client: Client, noteId: string): void {
+  const owned = client.awarenessIds.get(noteId);
+  if (!owned || owned.size === 0) return;
+  client.awarenessIds.delete(noteId);
+
+  const ids = Array.from(owned);
+  const owners = awarenessOwners.get(noteId);
+  if (owners) {
+    for (const id of ids) {
+      if (owners.get(id) === client) owners.delete(id);
+    }
+    if (owners.size === 0) awarenessOwners.delete(noteId);
+  }
+
+  const awareness = roomAwareness.get(noteId);
+  if (!awareness) return;
+  awarenessProtocol.removeAwarenessStates(awareness, ids, "leave");
+  const removal = awarenessProtocol.encodeAwarenessUpdate(awareness, ids);
+  broadcastYjsBinary(noteId, encodeAwarenessFrame(noteId, removal), client);
+}
+
 function forget(client: Client, noteId: string): void {
-  client.notes.delete(noteId);
+  const wasSubscribed = client.notes.delete(noteId);
+  const wasYjs = client.yjsNotes.delete(noteId);
+  clearClientAwareness(client, noteId);
+
   const inRoom = presence.get(noteId);
-  if (inRoom?.delete(client)) broadcastPresence(noteId);
-  rooms.get(noteId)?.delete(client);
-  // A peer that vanishes mid-edit must not leave a ghost caret behind.
-  if (client.carets.delete(noteId)) {
+  if (inRoom?.delete(client)) {
+    if (inRoom.size === 0) presence.delete(noteId);
+    broadcastPresence(noteId);
+  }
+
+  const room = rooms.get(noteId);
+  if (room) {
+    room.delete(client);
+    if (room.size === 0) {
+      rooms.delete(noteId);
+      const awareness = roomAwareness.get(noteId);
+      if (awareness) {
+        awareness.destroy();
+        roomAwareness.delete(noteId);
+      }
+      awarenessOwners.delete(noteId);
+    }
+  }
+
+  if (wasYjs) {
+    releaseLiveDoc(noteId);
+  }
+
+  if (wasSubscribed && client.carets.delete(noteId)) {
     broadcastCursor(noteId, null, client.email, {
       position: null,
       anchor: "",
@@ -139,10 +267,6 @@ function forget(client: Client, noteId: string): void {
   }
 }
 
-// Carets are ephemeral: relayed to the rest of the room, never persisted,
-// versioned, or replayed across reconnects — but held long enough to hand to
-// the next person who opens the note. The sender is skipped by identity, not
-// by email, so a second tab of the same person still sees this tab's caret.
 function broadcastCursor(
   noteId: string,
   sender: Client | null,
@@ -151,7 +275,7 @@ function broadcastCursor(
 ): void {
   for (const peer of rooms.get(noteId) ?? []) {
     if (peer === sender) continue;
-    send(peer, { type: "cursor", noteId, cursor: { email, ...cursor } });
+    sendJson(peer, { type: "cursor", noteId, cursor: { email, ...cursor } });
   }
 }
 
@@ -181,23 +305,333 @@ function handleCursor(
   broadcastCursor(message.noteId, client, client.email, cursor);
 }
 
-// Push the note's current state to every subscriber that may see it. Called
-// after any write: content save, visibility change, or the note vanishing.
-export function liveNoteChanged(noteId: string): void {
-  const room = rooms.get(noteId);
-  if (!room || room.size === 0) return;
+// Sanitize an incoming Yjs Awareness update so a browser can never spoof
+// another user's email, impersonate an AI agent, or overwrite another socket's
+// awareness clientID. Returns the re-encoded sanitized payload, or null if
+// nothing valid remained.
+function sanitizeAwarenessPayload(
+  client: Client,
+  noteId: string,
+  payload: Uint8Array,
+): Uint8Array | null {
+  let owners = awarenessOwners.get(noteId);
+  if (!owners) {
+    owners = new Map();
+    awarenessOwners.set(noteId, owners);
+  }
+  let ownedByClient = client.awarenessIds.get(noteId);
+  if (!ownedByClient) {
+    ownedByClient = new Set();
+    client.awarenessIds.set(noteId, ownedByClient);
+  }
+
+  let dec: decoding.Decoder;
+  try {
+    dec = decoding.createDecoder(payload);
+    const len = decoding.readVarUint(dec);
+    const entries: Array<{
+      clientID: number;
+      clock: number;
+      stateStr: string;
+    }> = [];
+
+    for (let i = 0; i < len; i += 1) {
+      const clientID = decoding.readVarUint(dec);
+      const clock = decoding.readVarUint(dec);
+      const rawStr = decoding.readVarString(dec);
+
+      const currentOwner = owners.get(clientID);
+      if (currentOwner && currentOwner !== client) {
+        // Refuse hijacking another connection's awareness entry.
+        continue;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawStr);
+      } catch {
+        continue;
+      }
+
+      if (parsed === null) {
+        owners.delete(clientID);
+        ownedByClient.delete(clientID);
+        entries.push({ clientID, clock, stateStr: "null" });
+        continue;
+      }
+
+      if (typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      owners.set(clientID, client);
+      ownedByClient.add(clientID);
+
+      const obj = parsed as Record<string, unknown>;
+      const sanitized: Record<string, unknown> = {
+        user: { email: client.email, agent: false },
+      };
+      if (
+        obj.cursor !== undefined &&
+        obj.cursor !== null &&
+        typeof obj.cursor === "object"
+      ) {
+        const cur = obj.cursor as Record<string, unknown>;
+        sanitized.cursor = {
+          anchor: cur.anchor ?? null,
+          head: cur.head ?? null,
+        };
+      }
+      entries.push({
+        clientID,
+        clock,
+        stateStr: JSON.stringify(sanitized),
+      });
+    }
+
+    if (entries.length === 0) return null;
+    const enc = encoding.createEncoder();
+    encoding.writeVarUint(enc, entries.length);
+    for (const entry of entries) {
+      encoding.writeVarUint(enc, entry.clientID);
+      encoding.writeVarUint(enc, entry.clock);
+      encoding.writeVarString(enc, entry.stateStr);
+    }
+    return encoding.toUint8Array(enc);
+  } catch {
+    return null;
+  }
+}
+
+function sendInitialYjsSync(client: Client, noteId: string): boolean {
+  const ydoc = acquireLiveDoc(noteId, client.email);
+  if (!ydoc) {
+    sendJson(client, { type: "gone", noteId });
+    return false;
+  }
+  if (!client.yjsNotes.has(noteId)) {
+    client.yjsNotes.add(noteId);
+  } else {
+    // Already held a ref for this client; release the duplicate acquisition.
+    releaseLiveDoc(noteId);
+  }
+
+  let awareness = roomAwareness.get(noteId);
+  if (!awareness) {
+    awareness = new awarenessProtocol.Awareness(ydoc);
+    roomAwareness.set(noteId, awareness);
+  }
+
+  // Send server's SyncStep1 so the client can reply with any offline edits
+  // the server hasn't seen yet.
+  const syncEnc = encoding.createEncoder();
+  syncProtocol.writeSyncStep1(syncEnc, ydoc);
+  sendBinary(client, encodeSyncFrame(noteId, encoding.toUint8Array(syncEnc)));
+
+  // Replay existing browser peers' awareness (carets & selections) to the joiner.
+  const activeIds = Array.from(awareness.getStates().keys());
+  if (activeIds.length > 0) {
+    const update = awarenessProtocol.encodeAwarenessUpdate(
+      awareness,
+      activeIds,
+    );
+    sendBinary(client, encodeAwarenessFrame(noteId, update));
+  }
+  return true;
+}
+
+function scheduleThrottledMetaBroadcast(noteId: string): void {
+  if (metaThrottleTimers.has(noteId)) return;
+  const timer = setTimeout(() => {
+    metaThrottleTimers.delete(noteId);
+    const note = peekNote(noteId);
+    if (!note) return;
+    const snap = snapshot(note);
+    for (const peer of clients) {
+      if (canView(note, peer.email)) {
+        sendJson(peer, { type: "note", note: snap });
+      }
+    }
+  }, META_BROADCAST_THROTTLE_MS);
+  timer.unref?.();
+  metaThrottleTimers.set(noteId, timer);
+}
+
+function handleBinaryMessage(client: Client, raw: Buffer): void {
+  if (raw.byteLength === 0 || raw.byteLength > MAX_BINARY_FRAME_BYTES) return;
+  const data = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  let msgType: number;
+  let noteId: string;
+  let payload: Uint8Array;
+  let clientSeq = 0;
+
+  const dec = decoding.createDecoder(data);
+  try {
+    msgType = decoding.readVarUint(dec);
+    noteId = decoding.readVarString(dec);
+    payload = decoding.readVarUint8Array(dec);
+    if (msgType === YJS_MSG_SYNC && decoding.hasContent(dec)) {
+      clientSeq = decoding.readVarUint(dec);
+    }
+  } catch {
+    return;
+  }
+
+  if (!client.notes.has(noteId)) return;
+
   const note = peekNote(noteId);
-  for (const client of room) {
-    if (note && canView(note, client.email)) {
-      send(client, { type: "note", note: snapshot(note) });
+  if (!note || !canView(note, client.email)) {
+    forget(client, noteId);
+    sendJson(client, { type: "gone", noteId });
+    return;
+  }
+
+  if (msgType === YJS_MSG_AWARENESS) {
+    if (!client.yjsNotes.has(noteId)) return;
+    const awareness = roomAwareness.get(noteId);
+    if (!awareness) return;
+    const sanitized = sanitizeAwarenessPayload(client, noteId, payload);
+    if (!sanitized) return;
+    try {
+      awarenessProtocol.applyAwarenessUpdate(awareness, sanitized, client);
+    } catch {
+      return;
+    }
+    broadcastYjsBinary(noteId, encodeAwarenessFrame(noteId, sanitized), client);
+    return;
+  }
+
+  if (msgType !== YJS_MSG_SYNC) return;
+
+  if (!client.yjsNotes.has(noteId)) {
+    if (!sendInitialYjsSync(client, noteId)) return;
+  }
+
+  let syncType: number;
+  const syncDec = decoding.createDecoder(payload);
+  try {
+    syncType = decoding.readVarUint(syncDec);
+  } catch {
+    return;
+  }
+
+  if (syncType === syncProtocol.messageYjsSyncStep1) {
+    let remoteStateVector: Uint8Array;
+    try {
+      remoteStateVector = decoding.readVarUint8Array(syncDec);
+    } catch {
+      return;
+    }
+    const ydoc = acquireLiveDoc(noteId, client.email);
+    if (!ydoc) {
+      forget(client, noteId);
+      sendJson(client, { type: "gone", noteId });
+      return;
+    }
+    try {
+      const replyEnc = encoding.createEncoder();
+      syncProtocol.writeSyncStep2(replyEnc, ydoc, remoteStateVector);
+      sendBinary(
+        client,
+        encodeSyncFrame(noteId, encoding.toUint8Array(replyEnc)),
+      );
+      if (clientSeq > 0) {
+        sendBinary(client, encodeAckFrame(noteId, clientSeq, note.version));
+      }
+    } finally {
+      releaseLiveDoc(noteId);
+    }
+    return;
+  }
+
+  if (
+    syncType === syncProtocol.messageYjsSyncStep2 ||
+    syncType === syncProtocol.messageYjsUpdate
+  ) {
+    let update: Uint8Array;
+    try {
+      update = decoding.readVarUint8Array(syncDec);
+    } catch {
+      return;
+    }
+    const result = applyClientYjsUpdate(noteId, update, client.email);
+    if (result.status === "forbidden") {
+      forget(client, noteId);
+      sendJson(client, { type: "gone", noteId });
+      return;
+    }
+    if (result.status === "invalid") {
+      return;
+    }
+    if (result.status === "noop") {
+      if (clientSeq > 0) {
+        sendBinary(
+          client,
+          encodeAckFrame(noteId, clientSeq, result.note.version),
+        );
+      }
+      return;
+    }
+    if (clientSeq > 0) {
+      sendBinary(
+        client,
+        encodeAckFrame(noteId, clientSeq, result.note.version),
+      );
+    }
+    const updateEnc = encoding.createEncoder();
+    syncProtocol.writeUpdate(updateEnc, result.delta);
+    broadcastYjsBinary(
+      noteId,
+      encodeSyncFrame(noteId, encoding.toUint8Array(updateEnc)),
+      client,
+    );
+    callbacks.onYjsNoteSaved?.(result.note, { email: client.email });
+    scheduleThrottledMetaBroadcast(noteId);
+  }
+}
+
+// Broadcast a Yjs delta produced by a server-side REST or MCP write to every
+// browser tab currently subscribed to `noteId`.
+export function liveNoteYjsDelta(noteId: string, delta: Uint8Array): void {
+  const room = rooms.get(noteId);
+  if (!room || room.size === 0 || delta.byteLength === 0) return;
+  const enc = encoding.createEncoder();
+  syncProtocol.writeUpdate(enc, delta);
+  const frame = encodeSyncFrame(noteId, encoding.toUint8Array(enc));
+  broadcastYjsBinary(noteId, frame, null);
+}
+
+// Push the note's current metadata snapshot to every connected browser allowed
+// to see it, and immediately evict any room subscriber that lost visibility
+// (e.g. `public` -> `private` or deleted).
+export function liveNoteChanged(noteId: string): void {
+  const note = peekNote(noteId);
+  const room = rooms.get(noteId);
+  if (room) {
+    for (const member of Array.from(room)) {
+      if (!note || !canView(note, member.email)) {
+        forget(member, noteId);
+        sendJson(member, { type: "gone", noteId });
+      }
+    }
+  }
+  const snap = note ? snapshot(note) : null;
+  for (const client of clients) {
+    if (note && snap && canView(note, client.email)) {
+      sendJson(client, { type: "note", note: snap });
+    } else if (!note) {
+      sendJson(client, { type: "gone", noteId });
     } else {
-      // Deleted, or made private by someone else: nothing left to show.
-      send(client, { type: "gone", noteId });
+      // A note made private must vanish from non-owners' sidebars even if they
+      // did not currently have it open in the editor pane.
+      sendJson(client, { type: "gone", noteId });
     }
   }
 }
 
 export function liveNoteGone(noteId: string): void {
+  const timer = metaThrottleTimers.get(noteId);
+  if (timer) {
+    clearTimeout(timer);
+    metaThrottleTimers.delete(noteId);
+  }
   liveNoteChanged(noteId);
   presence.delete(noteId);
   clearAllAgentPresence(noteId);
@@ -210,9 +644,9 @@ export function liveTaskChanged(taskId: string): void {
   const task = peekTask(taskId);
   for (const client of clients) {
     if (task && canViewTask(task, client.email)) {
-      send(client, { type: "task", task });
+      sendJson(client, { type: "task", task });
     } else {
-      send(client, { type: "task_gone", taskId });
+      sendJson(client, { type: "task_gone", taskId });
     }
   }
 }
@@ -220,7 +654,7 @@ export function liveTaskChanged(taskId: string): void {
 export function liveTaskGone(taskId: string): void {
   if (clients.size === 0) return;
   for (const client of clients) {
-    send(client, { type: "task_gone", taskId });
+    sendJson(client, { type: "task_gone", taskId });
   }
 }
 
@@ -228,13 +662,9 @@ export interface AgentCursorOptions {
   noteId: string;
   actor: Actor;
   sessionId?: string;
-  // Where the caret sits, in the agent's coordinates: a character offset in the
-  // markdown plus the text it sits behind. Receivers relocate by the anchor, so
-  // the offset is only ever a fallback (see LiveCursor).
   position: number | null;
   anchor: string;
   version: number;
-  // "editing" while the agent is typing, "viewing" when it is reading along.
   state?: PresenceState;
 }
 
@@ -249,8 +679,6 @@ function sameCaret(
   );
 }
 
-// Announce where an agent is in a note: everyone else in the room sees a caret
-// and a chip attributed to that agent, and can watch it move as the agent works.
 export function liveAgentCursor(options: AgentCursorOptions): void {
   const { actor, noteId } = options;
   if (!actor.agent) return;
@@ -271,9 +699,6 @@ export function liveAgentCursor(options: AgentCursorOptions): void {
   }
   const state: PresenceState = options.state ?? "editing";
   const existing = agents.get(key);
-  // A caret that has not moved and a chip that has not changed are not news:
-  // resending them would make every peer's overlay blink for nothing. The timer
-  // still restarts, because the agent being quiet is not the agent being gone.
   if (
     existing &&
     existing.state === state &&
@@ -294,8 +719,6 @@ export function liveAgentCursor(options: AgentCursorOptions): void {
   entry.sessionId = options.sessionId ?? "";
   entry.caret = caret;
   entry.state = state;
-  // An agent that typed is still around afterwards, reading; one that has only
-  // been reading has nothing to fall back to.
   entry.settlesTo = state === "editing" ? "viewing" : null;
   agents.set(key, entry);
   setAgentTimer(entry, noteId, key);
@@ -309,7 +732,6 @@ function setAgentTimer(
   key: string,
 ): void {
   if (entry.timer) clearTimeout(entry.timer);
-  // Presence sweeps must not keep a closing process alive.
   entry.timer = setTimeout(
     () => decayAgentPresence(noteId, key),
     AGENT_IDLE_MS[entry.state],
@@ -317,8 +739,6 @@ function setAgentTimer(
   entry.timer.unref?.();
 }
 
-// Agent presence fades the way a person's would: the typing stops, the chip goes
-// from "is editing" to "is viewing", and only later does the caret leave.
 function decayAgentPresence(noteId: string, key: string): void {
   const entry = agentPresence.get(noteId)?.get(key);
   if (!entry) return;
@@ -333,8 +753,6 @@ function decayAgentPresence(noteId: string, key: string): void {
   broadcastPresence(noteId);
 }
 
-// An MCP session that closes takes its agent's presence with it: nobody should
-// keep watching a caret for an agent that has already gone home.
 export function liveAgentLeaveSession(sessionId: string): void {
   if (sessionId.length === 0) return;
   for (const [noteId, agents] of agentPresence) {
@@ -373,7 +791,11 @@ function attach(client: Client): void {
   client.socket.on("pong", () => {
     client.alive = true;
   });
-  client.socket.on("message", (raw: Buffer) => {
+  client.socket.on("message", (raw: Buffer, isBinary: boolean) => {
+    if (isBinary) {
+      handleBinaryMessage(client, raw);
+      return;
+    }
     let message: LiveClientMessage;
     try {
       message = JSON.parse(String(raw)) as LiveClientMessage;
@@ -383,8 +805,7 @@ function attach(client: Client): void {
     if (message.type === "subscribe") {
       const note = peekNote(message.noteId);
       if (!note || !canView(note, client.email)) {
-        // Not ours to watch; say so instead of leaving the client waiting.
-        send(client, { type: "gone", noteId: message.noteId });
+        sendJson(client, { type: "gone", noteId: message.noteId });
         return;
       }
       client.notes.add(message.noteId);
@@ -395,21 +816,25 @@ function attach(client: Client): void {
       }
       room.add(client);
       setPresence(client, message.noteId, "viewing");
-      // Carets already in the room belong to the joiner's eyes too; the
-      // live relay only ever reaches clients present at the time.
+      if (message.yjs) {
+        if (!sendInitialYjsSync(client, message.noteId)) {
+          forget(client, message.noteId);
+          return;
+        }
+      }
+      // Replay raw JSON carets & live agent carets to the joiner.
       for (const peer of room) {
         const caret = peer.carets.get(message.noteId);
         if (caret) {
-          send(client, {
+          sendJson(client, {
             type: "cursor",
             noteId: message.noteId,
             cursor: { email: peer.email, ...caret },
           });
         }
       }
-      // A live agent's caret belongs to the replay too: it is not a socket.
       for (const agent of agentPresence.get(message.noteId)?.values() ?? []) {
-        send(client, {
+        sendJson(client, {
           type: "cursor",
           noteId: message.noteId,
           cursor: { email: agent.actor.email, agent: true, ...agent.caret },
@@ -425,17 +850,22 @@ function attach(client: Client): void {
   });
   client.socket.on("close", () => {
     clients.delete(client);
-    // forget() only removes the note it is given, so iterating the live set
-    // while it sheds its current entry is safe.
-    for (const noteId of client.notes) forget(client, noteId);
+    for (const noteId of Array.from(client.notes)) forget(client, noteId);
   });
   client.socket.on("error", () => {
     client.socket.terminate();
   });
 }
 
-export function initLive(server: HttpServer): void {
-  const wss = new WebSocketServer({ noServer: true });
+export function initLive(
+  server: HttpServer,
+  hubCallbacks: LiveHubCallbacks = {},
+): void {
+  callbacks = hubCallbacks;
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_BINARY_FRAME_BYTES,
+  });
   server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     let path = "";
     let queryEmail: string | null = null;
@@ -446,7 +876,7 @@ export function initLive(server: HttpServer): void {
     } catch {
       // Malformed request URL: fall through to the rejection below.
     }
-    if (path !== "/ws") return; // somebody else's upgrade
+    if (path !== "/ws") return;
     void identityFromHandshake({ headers: req.headers, queryEmail }).then(
       (identity) => {
         if (!identity) {
@@ -459,6 +889,8 @@ export function initLive(server: HttpServer): void {
             socket: ws,
             email: identity.email,
             notes: new Set(),
+            yjsNotes: new Set(),
+            awarenessIds: new Map(),
             carets: new Map(),
             alive: true,
           };
@@ -469,8 +901,6 @@ export function initLive(server: HttpServer): void {
     );
   });
 
-  // Drop sockets that stopped answering pings, so dead tabs leave their
-  // presence behind instead of haunting the roster.
   const heartbeat = setInterval(() => {
     for (const client of clients) {
       if (!client.alive) {

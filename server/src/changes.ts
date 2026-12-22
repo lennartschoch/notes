@@ -7,24 +7,31 @@ import {
   updateNote as storeUpdateNote,
   type UpdateResult,
 } from "./store.js";
-import { liveNoteChanged, liveNoteGone } from "./ws.js";
+import { liveNoteChanged, liveNoteGone, liveNoteYjsDelta } from "./ws.js";
 import type { Actor, Note, Visibility } from "./types.js";
 
-// The single write path for notes. The REST API and the MCP tools both mutate
-// notes through these functions, so every surface gets the same side effects
-// without having to remember them: push notifications for the other people a
-// shared note is shared with, and staleness notifications for the MCP
-// sessions that watch note:// resources. Reading stays on store.ts.
+// The single write path for notes. REST, MCP, and live Yjs edits all flow
+// through here for side effects so every surface triggers the same push
+// notifications, MCP resource staleness updates, and live broadcasts.
 
-// Announce a saved note: push-notify the people who did not just edit it (only
-// public notes have other people), tell the MCP sessions, and push the snapshot
-// to whoever has the note open. Presence is not announced here: a human's own tab
-// reports it over the socket, and an agent's caret is announced by the MCP tools,
-// which know where in the note the change landed.
-function announceSaved(note: Note, actor: Actor): void {
+function announceSaved(
+  note: Note,
+  actor: Actor,
+  yjsDelta?: Uint8Array | null,
+): void {
   if (note.visibility === "public") scheduleNoteChange(note, actor);
   noteChanged(note.id);
+  if (yjsDelta && yjsDelta.byteLength > 0) {
+    liveNoteYjsDelta(note.id, yjsDelta);
+  }
   liveNoteChanged(note.id);
+}
+
+// Side effects for live Yjs edits persisted directly by the WebSocket hub
+// (binary delta broadcast and throttled sidebar snapshots happen in ws.ts).
+export function announceYjsEdit(note: Note, actor: Actor): void {
+  if (note.visibility === "public") scheduleNoteChange(note, actor);
+  noteChanged(note.id);
 }
 
 export async function createNote(
@@ -38,9 +45,8 @@ export async function createNote(
       ? ((await storeSetNoteVisibility(note.id, visibility, actor.email)) ??
         note)
       : note;
-  // Creating notifies nobody by push (the editors list is empty), but the
-  // shared MCP index gained an entry.
   noteChanged(finalNote.id);
+  liveNoteChanged(finalNote.id);
   return finalNote;
 }
 
@@ -58,7 +64,9 @@ export async function updateNote(
     actor.email,
     baseContent,
   );
-  if (result.status === "ok") announceSaved(result.note, actor);
+  if (result.status === "ok") {
+    announceSaved(result.note, actor, result.yjsDelta);
+  }
   return result;
 }
 
@@ -70,8 +78,8 @@ export async function setNoteVisibility(
   const note = await storeSetNoteVisibility(id, visibility, actor.email);
   if (note) {
     noteChanged(id);
-    // Subscribers who just lost sight of the note receive a `gone` from the
-    // hub's per-reader visibility filter.
+    // Subscribers who just lost sight of the note are evicted from its Yjs
+    // room and receive `gone` immediately.
     liveNoteChanged(id);
   }
   return note;

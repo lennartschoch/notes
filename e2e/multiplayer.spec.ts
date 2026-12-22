@@ -5,11 +5,10 @@ const BOB = { "x-dev-user-email": "bob@test" };
 
 const PRIVATE_NOTE = "Alice private alpha";
 const PUBLIC_NOTE = "Alice public bravo";
+const REVOKED_NOTE = "Alice revocable charlie";
 const RAPID_NOTE = "Alice rapid note";
 const ALICE_EDIT = "plus alice edit";
 const BOB_EDIT = "plus bob edit";
-const DEVICE_TWO_EDIT = "device two edit";
-const SAVE_DEBOUNCE_MS = 800;
 
 interface Note {
   id: string;
@@ -34,9 +33,6 @@ function noteButton(page: Page, title: string) {
   return noteItem(page, title).getByRole("button").first();
 }
 
-// The app refreshes on window focus and tab visibility; dispatch both so a
-// "second device" pulls the latest state immediately instead of waiting for the
-// periodic poll.
 async function wake(page: Page) {
   await page.evaluate(() => {
     window.dispatchEvent(new Event("focus"));
@@ -48,37 +44,14 @@ async function appendToNote(page: Page, text: string) {
   const content = editor(page);
   await content.click();
   await page.keyboard.press("Control+End");
-  // Rich-text (ProseMirror) re-renders on every keystroke; injecting the whole
-  // string as one input event avoids racing the editor's caret position.
   await page.keyboard.insertText(text);
 }
 
 test("multiplayer note lifecycle", async ({ browser, playwright, baseURL }) => {
+  test.setTimeout(120_000);
   const aliceContext = await browser.newContext({ extraHTTPHeaders: ALICE });
   const deviceTwoContext = await browser.newContext({
     extraHTTPHeaders: ALICE,
-  });
-  // "Device two" has no live channel: its WebSocket never opens, so the
-  // stale-version scenarios can freeze its view by blocking REST refreshes
-  // alone, exactly like a client stuck behind a broken connection.
-  await deviceTwoContext.addInitScript(() => {
-    class DeadWebSocket {
-      static readonly OPEN = 1;
-      readyState = 3;
-      onopen: unknown = null;
-      onmessage: unknown = null;
-      onclose: unknown = null;
-      onerror: unknown = null;
-      constructor() {
-        setTimeout(
-          () => (this.onclose as ((e: unknown) => void) | null)?.({}),
-          0,
-        );
-      }
-      send(): void {}
-      close(): void {}
-    }
-    (window as unknown as { WebSocket: unknown }).WebSocket = DeadWebSocket;
   });
   const bobContext = await browser.newContext({ extraHTTPHeaders: BOB });
   const alicePage = await aliceContext.newPage();
@@ -90,7 +63,6 @@ test("multiplayer note lifecycle", async ({ browser, playwright, baseURL }) => {
   });
 
   let publicNoteId = "";
-  let versionAtDeviceTwo = 0;
 
   try {
     await test.step("creates a private note that persists across reloads", async () => {
@@ -127,10 +99,8 @@ test("multiplayer note lifecycle", async ({ browser, playwright, baseURL }) => {
         alicePage.getByRole("button", { name: "Public", exact: true }),
       ).toBeVisible();
 
-      await wake(bobPage);
       await expect(noteButton(bobPage, PUBLIC_NOTE)).toBeVisible();
       await expect(noteItem(bobPage, PRIVATE_NOTE)).toHaveCount(0);
-      await expect(noteItem(bobPage, PUBLIC_NOTE)).toBeVisible();
     });
 
     await test.step("propagates one user's edit to another user's open view", async () => {
@@ -138,10 +108,9 @@ test("multiplayer note lifecycle", async ({ browser, playwright, baseURL }) => {
       await expect(editor(bobPage)).toContainText(PUBLIC_NOTE);
 
       await noteButton(alicePage, PUBLIC_NOTE).click();
-      await appendToNote(alicePage, ALICE_EDIT);
+      await appendToNote(alicePage, ` ${ALICE_EDIT}`);
       await expect(status(alicePage)).toHaveText("Saved");
 
-      await wake(bobPage);
       await expect(editor(bobPage)).toContainText(ALICE_EDIT);
     });
 
@@ -157,19 +126,17 @@ test("multiplayer note lifecycle", async ({ browser, playwright, baseURL }) => {
         bobPage.getByRole("button", { name: "Public", exact: true }),
       ).toBeDisabled();
 
-      // The edit must survive a reload, not be silently dropped as if the note
-      // had been deleted (the non-owner write used to 404 on the server).
+      // The edit must survive a reload in SQLite.
       await bobPage.reload();
       await noteButton(bobPage, PUBLIC_NOTE).click();
       await expect(editor(bobPage)).toContainText(BOB_EDIT);
       await expect(editor(bobPage)).toContainText(ALICE_EDIT);
     });
 
-    await test.step("quarantines a conflicting save instead of overwriting", async () => {
+    await test.step("merges an offline edit with a concurrent online edit on reconnect without data loss", async () => {
       await deviceTwoPage.goto("/");
-      await wake(deviceTwoPage);
       await noteButton(deviceTwoPage, PUBLIC_NOTE).click();
-      await expect(editor(deviceTwoPage)).toContainText(ALICE_EDIT);
+      await expect(editor(deviceTwoPage)).toContainText(BOB_EDIT);
 
       const list = (await (await aliceApi.get("/api/notes")).json()) as Note[];
       const note = list.find((candidate) =>
@@ -177,71 +144,40 @@ test("multiplayer note lifecycle", async ({ browser, playwright, baseURL }) => {
       );
       if (!note) throw new Error("public note not found via API");
       publicNoteId = note.id;
-      versionAtDeviceTwo = note.version;
 
-      // Freeze device two's base version by blocking list refreshes, then move
-      // the server forward from "device one". Device two's next save is now
-      // guaranteed to carry a stale version.
-      await deviceTwoContext.route(/\/api\/notes$/, (route) => route.abort());
-      const bumped = await aliceApi.put(`/api/notes/${publicNoteId}`, {
-        data: { content: "server side change", version: versionAtDeviceTwo },
-      });
-      expect(bumped.ok()).toBeTruthy();
-
-      await appendToNote(deviceTwoPage, ` ${DEVICE_TWO_EDIT}`);
-      await expect(status(deviceTwoPage)).toHaveText("Changed elsewhere");
+      // Take device two offline while Alice keeps editing the exact same note
+      // online. Both edits touch the same paragraph; Yjs must merge them cleanly.
+      await deviceTwoContext.setOffline(true);
       await expect(
-        noteItem(deviceTwoPage, PUBLIC_NOTE).locator(
-          "svg.lucide-triangle-alert",
-        ),
-      ).toBeVisible();
+        deviceTwoPage.locator('[data-live-status="offline"]'),
+      ).toBeVisible({ timeout: 10_000 });
 
-      // The local edit is preserved and visible, nothing vanishes.
-      await expect(editor(deviceTwoPage)).toContainText(DEVICE_TWO_EDIT);
+      await editor(deviceTwoPage).click();
+      await deviceTwoPage.keyboard.press("Control+End");
+      await deviceTwoPage.keyboard.insertText(" offline-device-two");
+      await expect(status(deviceTwoPage)).toHaveText("Saved on device");
 
-      // The server copy was never overwritten by the stale save.
-      const after = (await (
-        await aliceApi.get(`/api/notes/${publicNoteId}`)
-      ).json()) as Note;
-      expect(after.content).toBe("server side change");
-      expect(after.version).toBe(versionAtDeviceTwo + 1);
-    });
+      await editor(alicePage).click();
+      await alicePage.keyboard.press("Control+Home");
+      await alicePage.keyboard.insertText("online-alice ");
+      await expect(status(alicePage)).toHaveText("Saved");
 
-    await test.step("does not clobber a quarantined edit when refreshing", async () => {
-      await deviceTwoContext.unroute(/\/api\/notes$/);
-
-      const bumped = await aliceApi.put(`/api/notes/${publicNoteId}`, {
-        data: { content: "even newer server", version: versionAtDeviceTwo + 1 },
-      });
-      expect(bumped.ok()).toBeTruthy();
-
-      await wake(deviceTwoPage);
-      await expect(editor(deviceTwoPage)).toContainText(DEVICE_TWO_EDIT);
-      await expect(editor(deviceTwoPage)).not.toContainText(
-        "even newer server",
+      // Reconnect device two -> offline CRDT ops merge with Alice's online edit.
+      await deviceTwoContext.setOffline(false);
+      await deviceTwoPage.evaluate(() =>
+        window.dispatchEvent(new Event("online")),
       );
-    });
 
-    await test.step("resolves the conflict by loading the server version", async () => {
-      deviceTwoPage.once("dialog", (dialog) => {
-        expect(dialog.type()).toBe("confirm");
-        void dialog.accept();
+      await expect(status(deviceTwoPage)).toHaveText("Saved", {
+        timeout: 10_000,
       });
-      await noteButton(deviceTwoPage, PUBLIC_NOTE).click();
-
-      await expect(editor(deviceTwoPage)).toContainText("even newer server");
-      await expect(editor(deviceTwoPage)).not.toContainText(DEVICE_TWO_EDIT);
-      await expect(status(deviceTwoPage)).not.toHaveText("Changed elsewhere");
-      await expect(
-        noteItem(deviceTwoPage, PUBLIC_NOTE).locator(
-          "svg.lucide-triangle-alert",
-        ),
-      ).toHaveCount(0);
+      await expect(editor(deviceTwoPage)).toContainText("online-alice");
+      await expect(editor(deviceTwoPage)).toContainText("offline-device-two");
+      await expect(editor(alicePage)).toContainText("online-alice");
+      await expect(editor(alicePage)).toContainText("offline-device-two");
     });
 
     await test.step("propagates deletion to the other user", async () => {
-      // Locate by id: with live sync on, the list title follows the server
-      // text, which earlier steps rewrote several times.
       const publicItem = (page: Page) =>
         page.locator(`li[data-note-id="${publicNoteId}"]`);
       alicePage.once("dialog", (dialog) => void dialog.accept());
@@ -249,36 +185,68 @@ test("multiplayer note lifecycle", async ({ browser, playwright, baseURL }) => {
         .getByRole("button", { name: "Delete note" })
         .click();
       await expect(publicItem(alicePage)).toHaveCount(0);
-
-      await wake(bobPage);
-      await expect(publicItem(bobPage)).toHaveCount(0);
+      await expect(publicItem(bobPage)).toHaveCount(0, { timeout: 5_000 });
     });
 
-    await test.step("does not falsely quarantine a rapid second edit", async () => {
+    await test.step("evicts a collaborator immediately on visibility revocation and rejects late offline edits", async () => {
+      await alicePage.getByRole("button", { name: "New" }).click();
+      await appendToNote(alicePage, REVOKED_NOTE);
+      await expect(status(alicePage)).toHaveText("Saved");
+      await alicePage
+        .getByRole("button", { name: "Private", exact: true })
+        .click();
+
+      await expect(noteButton(bobPage, REVOKED_NOTE)).toBeVisible();
+      await noteButton(bobPage, REVOKED_NOTE).click();
+      await expect(editor(bobPage)).toContainText(REVOKED_NOTE);
+
+      // Bob goes offline and makes an edit while Alice revokes public access.
+      await bobContext.setOffline(true);
+      await expect(bobPage.locator('[data-live-status="offline"]')).toBeVisible(
+        { timeout: 10_000 },
+      );
+      await appendToNote(bobPage, " unauthorized-bob-edit");
+      await expect(status(bobPage)).toHaveText("Saved on device");
+
+      await alicePage
+        .getByRole("button", { name: "Public", exact: true })
+        .click();
+      await expect(
+        alicePage.getByRole("button", { name: "Private", exact: true }),
+      ).toBeVisible();
+
+      // When Bob reconnects, his offline update must be refused and the note
+      // must vanish from his UI without modifying Alice's private copy.
+      await bobContext.setOffline(false);
+      await bobPage.evaluate(() => window.dispatchEvent(new Event("online")));
+
+      await expect(noteItem(bobPage, REVOKED_NOTE)).toHaveCount(0, {
+        timeout: 10_000,
+      });
+      await expect(editor(alicePage)).toContainText(REVOKED_NOTE);
+      await expect(editor(alicePage)).not.toContainText(
+        "unauthorized-bob-edit",
+      );
+
+      // Clean up.
+      alicePage.once("dialog", (dialog) => void dialog.accept());
+      await noteItem(alicePage, REVOKED_NOTE)
+        .getByRole("button", { name: "Delete note" })
+        .click();
+      await expect(noteItem(alicePage, REVOKED_NOTE)).toHaveCount(0);
+    });
+
+    await test.step("streams rapid continuous edits cleanly without self-conflicts", async () => {
       await alicePage.getByRole("button", { name: "New" }).click();
       await appendToNote(alicePage, RAPID_NOTE);
       await expect(status(alicePage)).toHaveText("Saved");
 
-      // Delay the first PUT so the next keystroke is queued while it is still
-      // in flight — the exact race that used to capture a stale base version.
-      let delayed = false;
-      await aliceContext.route(/\/api\/notes\/[^/]+$/, async (route) => {
-        if (route.request().method() === "PUT" && !delayed) {
-          delayed = true;
-          await new Promise((resolve) => setTimeout(resolve, SAVE_DEBOUNCE_MS));
-        }
-        await route.continue();
-      });
-
       await appendToNote(alicePage, " one");
-      await alicePage.waitForTimeout(SAVE_DEBOUNCE_MS + 200);
       await appendToNote(alicePage, " two");
+      await appendToNote(alicePage, " three");
 
       await expect(status(alicePage)).toHaveText("Saved");
-      await expect(status(alicePage)).not.toHaveText("Changed elsewhere");
-      await expect(editor(alicePage)).toContainText("one two");
-
-      await aliceContext.unroute(/\/api\/notes\/[^/]+$/);
+      await expect(editor(alicePage)).toContainText("one two three");
     });
   } finally {
     await aliceApi.dispose();

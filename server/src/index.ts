@@ -27,6 +27,7 @@ import {
 } from "./sessions.js";
 import { sweep as sweepGuard } from "./guard.js";
 import {
+  announceYjsEdit,
   createNote,
   deleteNote,
   setNoteVisibility,
@@ -59,7 +60,7 @@ import {
   revokeKey,
   touchKey,
 } from "./keys.js";
-import { getNote, init, listNotes } from "./store.js";
+import { closeStore, getNote, init, listNotes } from "./store.js";
 import { getTask, initTasks, listTasks } from "./taskStore.js";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -481,5 +482,19 @@ const httpServer = app.listen(PORT, () => {
   console.log(`  access: ${accessSettings()}`);
 });
 // Live sync: the /ws upgrade rides the same HTTP server (and the same
-// Cloudflare Access identity) as the REST API.
-initLive(httpServer);
+// identity chain) as the REST API, carrying both Yjs CRDT sync and presence.
+initLive(httpServer, { onYjsNoteSaved: announceYjsEdit });
+
+function shutdown() {
+  httpServer.close(() => {
+    closeStore();
+    process.exit(0);
+  });
+  // Ensure we don't hang indefinitely on keep-alive sockets.
+  setTimeout(() => {
+    closeStore();
+    process.exit(0);
+  }, 3000).unref();
+}
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);

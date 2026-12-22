@@ -5,12 +5,15 @@ by one container that also speaks [MCP](MCP.md) — so an AI agent reads and wri
 the _same_ notes, as the same person, while that person watches the agent's caret
 move.
 
-There is no database and no web server in front. The notes are one JSON file on a
-volume, and beside it sit the password hashes, the sign-ins, the API keys and the
-push subscriptions. One image runs the SPA, the REST API, the live WebSocket, web
-push and `/mcp`, on one origin; the Dockerfile is multi-stage (the builder needs
-Vite, TypeScript and Tailwind, the runtime needs Express) and multi-arch, so it
-builds natively on a Pi as easily as on a laptop.
+There is no external database and no web server in front. Notes live in an
+embedded SQLite database (`notes.db`, WAL mode, storing Yjs CRDT state plus
+materialized markdown — automatically migrating any existing `notes.json` on
+first boot), and beside it sit the tasks, password hashes, sign-ins, API keys
+and push subscriptions. One image runs the SPA, the REST API, the live Yjs
+WebSocket, web push and `/mcp`, on one origin; the Dockerfile is multi-stage
+(the builder needs Vite, TypeScript and Tailwind, the runtime needs Express and
+Node's built-in SQLite) and multi-arch, so it builds natively on a Pi as easily
+as on a laptop.
 
 ## Run it
 
@@ -111,7 +114,7 @@ Everything the app remembers is in `/data`, and `/data` is a named volume
 
 | File            | Holds                                                      |
 | --------------- | ---------------------------------------------------------- |
-| `notes.json`    | the notes: markdown, owner, version                        |
+| `notes.db`      | the notes: SQLite WAL store with Yjs CRDT state & markdown |
 | `tasks.json`    | scheduled & backlog tasks: dates, times, recurrence, lists |
 | `accounts.json` | accounts — email, name, and a **hash** of each password    |
 | `sessions.json` | **hashes** of the outstanding session cookies, with device |
@@ -147,7 +150,8 @@ For the credential and MCP knobs, the table in
 | ----------------------- | ------------------------------- | ---------------------------------------------------------------------- |
 | `PORT`                  | `4000`                          | Port the API listens on, inside the container                          |
 | `NODE_ENV`              | —                               | `production`: the client bundle is served, and dev escapes are refused |
-| `NOTES_DATA_FILE`       | `/data/notes.json` in the image | Where the notes live; the file above hangs off this directory          |
+| `NOTES_DATA_FILE`       | `/data/notes.json` in the image | Data directory anchor (and legacy JSON import source for `notes.db`)   |
+| `NOTES_DB_FILE`         | `<data dir>/notes.db`           | Optional explicit path to the SQLite notes database                    |
 | `CF_ACCESS_TEAM_DOMAIN` | unset                           | Your Access team's `*.cloudflareaccess.com`                            |
 | `CF_ACCESS_AUD`         | unset                           | The Access application's audience; without both, Access gets a 401     |
 | `TRUST_PROXY`           | unset                           | Hops of `X-Forwarded-*` to believe                                     |
